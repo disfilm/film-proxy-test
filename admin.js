@@ -168,16 +168,16 @@ async function _upsertGlobalRows(env, rows, dataset, revision, atomicTail = null
       `INSERT INTO global_movies (movie_id, imdb_id, tmdb_id, title_original, title_tr, year, runtime, imdb_rating, imdb_votes, genres, directors, source_dataset, source_revision, source_row_hash, data_json, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(movie_id) DO UPDATE SET
-         imdb_id = excluded.imdb_id,
-         tmdb_id = excluded.tmdb_id,
-         title_original = excluded.title_original,
-         title_tr = excluded.title_tr,
-         year = excluded.year,
-         runtime = excluded.runtime,
-         imdb_rating = excluded.imdb_rating,
-         imdb_votes = excluded.imdb_votes,
-         genres = excluded.genres,
-         directors = excluded.directors,
+         imdb_id = COALESCE(excluded.imdb_id, global_movies.imdb_id),
+         tmdb_id = COALESCE(excluded.tmdb_id, global_movies.tmdb_id),
+         title_original = COALESCE(excluded.title_original, global_movies.title_original),
+         title_tr = COALESCE(excluded.title_tr, global_movies.title_tr),
+         year = COALESCE(excluded.year, global_movies.year),
+         runtime = COALESCE(excluded.runtime, global_movies.runtime),
+         imdb_rating = COALESCE(excluded.imdb_rating, global_movies.imdb_rating),
+         imdb_votes = COALESCE(excluded.imdb_votes, global_movies.imdb_votes),
+         genres = COALESCE(excluded.genres, global_movies.genres),
+         directors = COALESCE(excluded.directors, global_movies.directors),
          source_dataset = excluded.source_dataset,
          source_revision = excluded.source_revision,
          source_row_hash = excluded.source_row_hash,
@@ -1321,8 +1321,8 @@ export async function handleAdmin(request, env, ctx) {
         return jsonErr("Dosya parmak izi geçersiz", 400);
       }
 
-      if (!Number.isSafeInteger(totalRows) || totalRows < 1 || totalRows > 500000) {
-        return jsonErr("CSV satır sayısı geçersiz (1–500.000)", 400);
+      if (!Number.isSafeInteger(totalRows) || totalRows < 1) {
+        return jsonErr("CSV satır sayısı geçersiz; pozitif ve güvenli bir tam sayı olmalı", 400);
       }
 
       const dataset = String(body.fileName || "admin-upload.csv").slice(0, 255);
@@ -1400,9 +1400,9 @@ export async function handleAdmin(request, env, ctx) {
         !Number.isSafeInteger(startRow) ||
         startRow < 0 ||
         !rows.length ||
-        rows.length > 1000
+        rows.length > 10000
       ) {
-        return jsonErr("CSV parçası geçersiz (en fazla 1.000 satır)", 400);
+        return jsonErr("CSV parçası geçersiz (en fazla 10.000 satır)", 400);
       }
 
       const session = await env.DB.prepare(
@@ -1567,7 +1567,7 @@ export async function handleAdmin(request, env, ctx) {
 
       if (!jobId) return jsonErr("jobId gerekli", 400);
       if (!rows.length) return jsonErr("rows boş", 400);
-      if (rows.length > 250) return jsonErr("Tek chunk en fazla 250 satır olabilir", 400);
+      if (rows.length > 10000) return jsonErr("Tek chunk en fazla 10.000 satır olabilir", 400);
 
       const job = await env.DB.prepare(
         "SELECT * FROM import_jobs WHERE id = ?"
