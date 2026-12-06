@@ -13,9 +13,11 @@
   },
   "scripts": {
     "test:regressions": "node --test tests/regression-reviewed.test.mjs",
+    "test:eksi": "node --test tests/eksi.test.mjs",
     "test:tavily": "node --test tests/tavily-manager.test.mjs",
     "test:mdblist": "node --test --test-concurrency=1 tests/mdblist.test.mjs tests/mdblist-patch4.test.mjs",
     "test:providers": "node --test --test-concurrency=1 tests/provider-key-rotation.test.mjs tests/provider-shared-state.test.mjs tests/mdblist-review-quality.test.mjs",
-    "test:diagnostics": "node --test tests/runtime-diagnostics.test.mjs"
+    "test:diagnostics": "node --test tests/runtime-diagnostics.test.mjs",
+    "test:ui-patch": "node --test tests/ui-requested-fixes.test.mjs"
   }
 }

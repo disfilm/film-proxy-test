@@ -5,7 +5,7 @@
 
 import { corsHeaders } from "./cors.js";
 import SETTINGS from "./settings.js";
-import { getFilterVerdictDiagnostics } from "./db.js";
+import { getFilterVerdictDiagnostics, getProfileRow } from "./db.js";
 import { SCHEMA_VERSION, TAXONOMY_VERSION } from "./fields.config.js";
 import { testGeminiApiKey, testGroqApiKey } from "./llm.js";
 import { handleAuth, getCurrentUserWithAdminBridge } from "./auth.js";
@@ -14,6 +14,7 @@ import { handleSocial } from "./social.js";
 import { handleAdmin } from "./admin.js";
 import { processAdminTaskQueue } from "./admin-task-queue.js";
 import { getMDBListAccountStatus } from "./mdblist.js";
+import { getEksiReviews } from "./eksi.js";
 import { collectRuntimeDiagnostics } from "./runtime-diagnostics.js";
 import {
   GEMINI_MODEL_DEFAULT, GROQ_MODEL_DEFAULT, buildGeminiChain, buildGroqChain,
@@ -248,6 +249,7 @@ async function handleRequest(request, env, ctx) {
     path.startsWith("/auth/") ||
     path.startsWith("/user/") ||
     path.startsWith("/social/") ||
+    path.startsWith("/eksi/reviews/") ||
     (path.startsWith("/admin/") && path !== "/admin/taxonomy/validate" && path !== "/admin/runtime-diagnostics") ||
     path.startsWith("/movie/rating-stats/") ||
     path.startsWith("/movie/rating-users/") ||
@@ -261,6 +263,29 @@ async function handleRequest(request, env, ctx) {
 
   if (dbRequired && !env.DB) {
     return jsonError("Seçilen ortamın Turso veritabanına bağlanılamadı.", 503);
+  }
+
+  if (_u.pathname.startsWith("/eksi/reviews/")) {
+    if (request.method !== "GET") return jsonError("GET gerekli.", 405);
+    const movieId = _u.pathname.slice("/eksi/reviews/".length);
+    if (!/^\d{1,20}$/.test(movieId)) return jsonError("Geçersiz film kimliği.", 400);
+    try {
+      const profile = await getProfileRow(env, movieId);
+      const query = _u.searchParams;
+      const stored = profile?.data || {};
+      const movie = {
+        ...stored,
+        original_title: stored.original_title || query.get("original_title") || "",
+        title: stored.title || query.get("title") || "",
+        release_date: stored.release_date || query.get("release_date") || query.get("year") || ""
+      };
+      if (!movie.original_title && !movie.title) return jsonError("Film başlığı bulunamadı.", 404);
+      const result = await getEksiReviews(env, movieId, movie, request.signal);
+      return response({ ok: true, movieId, ...result });
+    } catch (error) {
+      console.warn("[eksi reviews]", error?.message || error);
+      return jsonError("Ekşi Sözlük yorumları şu anda alınamadı.", 502);
+    }
   }
 
   if (_u.pathname.startsWith("/auth/")) {

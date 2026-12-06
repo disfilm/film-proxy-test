@@ -256,6 +256,29 @@ const SETTINGS = {
     fieldsTtlDays: 30,
   },
 
+  // Ekşi Sözlük seçilmiş Türkçe film entry'leri. İstekler sıralı yapılır ve Turso'da önbelleğe alınır.
+  eksi: {
+    enabled: true,
+    // Başlıkta bu orana göre yorum hedefi hesaplanır; min/max sınırları uygulanır.
+    selectionRatio: 0.05,
+    minEntries: 10,
+    maxEntries: 50,
+    entriesPerPage: 10,
+    maxPagesPerMovie: 40,
+    maxEntriesPerAuthor: 1,
+    minimumTopicMatchScore: 75,
+    requestDelayMs: 750,
+    fetchTimeoutMs: 10000,
+    maxExecutionMs: 45000,
+    cacheTtlSeconds: 14 * 86400,
+    userAgent: "Disfilm/1.0 (+https://disfilm.github.io)",
+    quality: {
+      minimumTextChars: 150,
+      minimumWords: 20,
+      minimumUniqueWordRatio: 0.35,
+    },
+  },
+
   sources: {
     // Kaynak isteği için ayrıca süre tanımlanmamışsa kullanılacak genel zaman aşımıdır (milisaniye).
     defaultFetchTimeoutMs: 18000,
