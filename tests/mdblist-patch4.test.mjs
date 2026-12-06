@@ -19,8 +19,8 @@ test('MDBList snapshot cleanup uses centralized 30-day retention and bounded bat
 });
 
 test('release dates render from the MDBList source object and source panel uses image assets', async () => {
-  const render = await readFile(resolve(root, 'disfilm.github.io-main-1/app-render.js'), 'utf8');
-  const html = await readFile(resolve(root, 'disfilm.github.io-main-1/index.html'), 'utf8');
+  const render = await readFile(resolve(root, 'disfilm.github.io-main/app-render.js'), 'utf8');
+  const html = await readFile(resolve(root, 'disfilm.github.io-main/index.html'), 'utf8');
   assert.match(render, /m\.mdblist\?\.release_dates\?\.digital/);
   assert.match(render, /m\.mdblist\?\.release_dates\?\.physical/);
   assert.match(html, /themoviedb\.org\/assets\/v4\/logos/);
@@ -30,7 +30,7 @@ test('release dates render from the MDBList source object and source panel uses 
   assert.match(html, /static\.opensubtitles\.org\/gfx\/logo\.gif/);
   assert.match(html, /subsource\.net\/images\/small\/logo_full\.webp/);
   assert.match(html, /tavily\.com\/logos\/tavily-full\.svg/);
-  const styles = await readFile(resolve(root, 'disfilm.github.io-main-1/styles.css'), 'utf8');
-  assert.match(styles, /width:\.95cm;height:\.95cm/);
+  const styles = await readFile(resolve(root, 'disfilm.github.io-main/styles.css'), 'utf8');
+  assert.match(styles, /width:1\.05cm;height:1\.05cm/);
   assert.doesNotMatch(html, /source-logo-list"><span>/);
 });
