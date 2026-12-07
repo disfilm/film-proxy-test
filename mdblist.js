@@ -155,7 +155,7 @@ function normalize(data) {
   for(const r of Array.isArray(data.ratings)?data.ratings:[]) {
     const id=String(r.source||r.name||r.provider||"").toLowerCase().replace(/[^a-z0-9]/g,"");
     const key=map[id]; if(!key) continue;
-    ratings[key]={value:num(r.value??r.rating),score_type:r.score_type||r.type||null,classification:clean(r.classification||r.class||r.label),source:"mdblist",source_id:id,updated_at:now()};
+    ratings[key]={value:num(r.value??r.rating),score_type:r.score_type||r.type||null,votes:num(r.votes??r.vote_count),url:urlValue(r.url),classification:clean(r.classification||r.class||r.label),source:"mdblist",source_id:id,updated_at:now()};
   }
   const pg=data.parentsguide||data.parents_guide||data.parent_guide||{};
   const guide={

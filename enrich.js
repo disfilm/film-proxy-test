@@ -8,9 +8,12 @@ import { fetchMDBListMovie } from "./mdblist.js";
 export async function enrichClassic(env, movie, staleFields, outerSignal) {
   const need = new Set(staleFields); const updates = {}; const covered = new Set();
   const errors = [];
-  if (movie.id) {
+  const tmdbFields = new Set(["genres","genres_ids","spoken_languages","spoken_languages_ids","original_language","production_countries","production_countries_ids","runtime","adult","budget","revenue","watch_providers","production_companies","production_companies_ids","original_poster_path","poster_path","backdrop_path","overview","vote_average","vote_count","director","director_ids","writers","writers_ids","producers","cast","cast_ids","actor_count","keywords","keywords_ids","related_films","related_films_detail"]);
+  if (movie.id && [...need].some(field => tmdbFields.has(field))) {
     try {
-      const detail = await tmdb(env, `/movie/${movie.id}`, { language: "tr-TR", append_to_response: "credits,images,keywords,external_ids,recommendations,similar" }, outerSignal);
+      const uiLanguage = String(movie._uiLanguage || "tr").toLowerCase();
+      const tmdbLanguage = need.has("overview") ? (uiLanguage === "en" ? "en-US" : uiLanguage === "ar" ? "ar-SA" : "tr-TR") : "tr-TR";
+      const detail = await tmdb(env, `/movie/${movie.id}`, { language: tmdbLanguage, append_to_response: "credits,images,keywords,external_ids,recommendations,similar" }, outerSignal);
       const genres = Array.isArray(detail.genres) ? detail.genres : [];
       if (need.has("genres") && genres.length) { updates.genres = genres.map(g => g.name); covered.add("genres"); }
       if (need.has("genres_ids") && genres.length) { updates.genres_ids = genres.map(g => g.id); covered.add("genres_ids"); }
@@ -19,13 +22,25 @@ export async function enrichClassic(env, movie, staleFields, outerSignal) {
       if (need.has("spoken_languages_ids")) { updates.spoken_languages_ids = langs.map(l => l.iso_639_1); covered.add("spoken_languages_ids"); }
       const originalLang = detail.original_language || "";
       const countries = Array.isArray(detail.production_countries) ? detail.production_countries : [];
+      if (need.has("overview")) {
+        const overview = typeof detail.overview === "string" && detail.overview.trim() ? detail.overview.trim() : null;
+        updates.overview = overview;
+        if (overview) updates[`overview_${uiLanguage}`] = overview;
+        covered.add("overview");
+      }
+      if (need.has("poster_path")) { updates.poster_path = detail.poster_path || null; covered.add("poster_path"); }
+      if (need.has("backdrop_path")) { updates.backdrop_path = detail.backdrop_path || null; covered.add("backdrop_path"); }
+      if (need.has("vote_average")) { updates.vote_average = Number.isFinite(Number(detail.vote_average)) ? Number(detail.vote_average) : null; covered.add("vote_average"); }
+      if (need.has("vote_count")) { updates.vote_count = Number.isFinite(Number(detail.vote_count)) ? Number(detail.vote_count) : null; covered.add("vote_count"); }
       // === OMDb Country/Language çapraz doğrulaması ===
       let omdbCountry = null, omdbLanguage = null;
-      try {
-        const omdbData = await omdbBest(env, movie, outerSignal);
-        omdbCountry = omdbData.Country && omdbData.Country !== "N/A" ? omdbData.Country : null;
-        omdbLanguage = omdbData.Language && omdbData.Language !== "N/A" ? omdbData.Language : null;
-      } catch (e) { /* OMDb hatası çapraz kontrolü engellemesin */ }
+      if (need.has("production_countries") || need.has("original_language")) {
+        try {
+          const omdbData = await omdbBest(env, movie, outerSignal);
+          omdbCountry = omdbData.Country && omdbData.Country !== "N/A" ? omdbData.Country : null;
+          omdbLanguage = omdbData.Language && omdbData.Language !== "N/A" ? omdbData.Language : null;
+        } catch (e) { /* OMDb hatası çapraz kontrolü engellemesin */ }
+      }
 
       // === DÜZELTME: OMDb Country TMDB'yi EZMEZ, sadece UNION yapılır ===
       if (need.has("production_countries") || !countries.length) {
@@ -145,7 +160,7 @@ export async function enrichClassic(env, movie, staleFields, outerSignal) {
       if (!movie.imdb_id && detail.external_ids?.imdb_id) movie.imdb_id = detail.external_ids.imdb_id;
     } catch (e) { console.warn("tmdb detail enrich:", e.message); errors.push({ source: "tmdb", error: String(e.message || e) }); }
   }
-  if (["imdbRating","imdbVotes","imdbID","omdb_directors","actors","rated","awards","metascore","boxOffice","omdb_poster"].some(f => need.has(f))) {
+  if (["imdbRating","imdbVotes","imdbID","omdb_directors","actors","rated","awards","metascore","boxOffice","omdb_poster","omdb_ratings"].some(f => need.has(f))) {
     try {
       const data = await omdbBest(env, movie, outerSignal);
       const clean = (v) => (v === "N/A" || v === "" || v === undefined || v === null ? null : v);
@@ -191,7 +206,10 @@ export async function enrichClassic(env, movie, staleFields, outerSignal) {
   }
   // MDBList: ayrı kaynak nesnesi olarak saklanır; boş MDBList alanları diğer kaynakları ezmez.
   const imdbId = movie.imdb_id || movie.imdbID || updates.imdb_id || updates.imdbID;
-  if (imdbId && (need.has("mdblist") || need.has("mdblist_ratings") || need.has("parents_guide") || need.has("actor_count") || need.has("awards"))) {
+  const mdblistRatingFields = ["rotten_tomatoes_tomatometer","rotten_tomatoes_popcornmeter","metacritic_metascore","metacritic_user_score","letterboxd","trakt","rogerebert"];
+  const mdblistRequested = need.has("mdblist") || need.has("mdblist_ratings") || need.has("parents_guide") || need.has("awards_won") || need.has("awards_nominated") || need.has("reviews") || need.has("formats") || need.has("justwatch") || need.has("release_dates_digital") || need.has("release_dates_physical") || need.has("actor_count") || need.has("awards") || mdblistRatingFields.some(field => need.has(field));
+  if (mdblistRequested && !imdbId) errors.push({ source: "mdblist", error: "MDBList yenilemesi için IMDb ID bulunamadı." });
+  if (imdbId && mdblistRequested) {
     try {
       const md = await fetchMDBListMovie(env, imdbId, outerSignal, { accountNo: movie._mdblistAccountNo });
       if (md) {
@@ -257,6 +275,8 @@ export async function enrichClassic(env, movie, staleFields, outerSignal) {
             matches: updates.actor_count_source === "mdblist" || updates.actor_count_source === "mdblist_keyword_tag" ? null : updates.actor_count === md.actor_count_tag_count
           };
         }
+      } else {
+        errors.push({ source: "mdblist", error: "MDBList bu film için veri döndürmedi." });
       }
     } catch (e) { errors.push({source:"mdblist",error:String(e.message||e)}); }
   }

@@ -266,10 +266,10 @@ function passesLocalFilters(profile, filters) {
   if (filters.yearMin != null && year != null && year < filters.yearMin) return false;
   if (filters.yearMax != null && year != null && year > filters.yearMax) return false;
   const runtime = toNum(profile.runtime);
-  const tmdbRating = toNum(profile.vote_average);
-  if (filters.tmdbMin > 0 || filters.tmdbMax < 10) {
+  const tmdbRating = toNum(profile.vote_average) == null ? null : toNum(profile.vote_average) * 10;
+  if (filters.tmdbMin > 0 || filters.tmdbMax < 100) {
     if (tmdbRating == null) { if (!includeUnknown) return false; }
-    else if ((filters.tmdbMin > 0 && tmdbRating < filters.tmdbMin) || (filters.tmdbMax < 10 && tmdbRating > filters.tmdbMax)) return false;
+    else if ((filters.tmdbMin > 0 && tmdbRating < filters.tmdbMin) || (filters.tmdbMax < 100 && tmdbRating > filters.tmdbMax)) return false;
   }
   const tmdbVotes = toNum(profile.vote_count);
   const tmdbVotesMin = Number(filters.tmdbVotesMin) || 0;

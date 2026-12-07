@@ -7,6 +7,41 @@ import SETTINGS from "./settings.js";
 
 const now = () => Math.floor(Date.now() / 1000);
 
+function csvValuePresent(value) {
+  return value !== undefined && value !== null && value !== "" && !(Array.isArray(value) && value.length === 0);
+}
+export function csvImportedProfileFields(data) {
+  const out = {};
+  for (const key of ["original_language", "spoken_languages", "overview", "keywords", "production_companies", "budget", "revenue", "adult", "poster_path", "backdrop_path"]) {
+    if (csvValuePresent(data?.[key])) out[key] = data[key];
+  }
+  if (Array.isArray(data?.writers) && data.writers.length) out.writers = data.writers.map(name => ({ name: String(name).trim(), profile_path: null })).filter(person => person.name);
+  if (Array.isArray(data?.cast_names) && data.cast_names.length) out.cast = data.cast_names.map(name => ({ name: String(name).trim(), profile_path: null })).filter(person => person.name);
+  return out;
+}
+async function applyGlobalCsvFieldsToProfile(env, tmdbId) {
+  const row = await env.DB.prepare(`SELECT data_json FROM global_movies WHERE tmdb_id=? ORDER BY updated_at DESC LIMIT 1`).bind(Number(tmdbId)).first();
+  if (!row) return { applied: [], skipped: 0 };
+  let data = {};
+  try { data = JSON.parse(row.data_json || "{}"); } catch {}
+  const incoming = csvImportedProfileFields(data);
+  if (!Object.keys(incoming).length) return { applied: [], skipped: 0 };
+  const existing = await getProfileRow(env, String(tmdbId));
+  if (!existing?.data) return { applied: [], skipped: Object.keys(incoming).length };
+  const profile = { ...existing.data };
+  const applied = [];
+  for (const [field, value] of Object.entries(incoming)) {
+    if (csvValuePresent(profile[field])) continue; // güvenilir mevcut kaynak verisi ezilmez
+    profile[field] = value;
+    applied.push(field);
+  }
+  if (applied.length) {
+    await putProfileRow(env, String(tmdbId), existing.data.title, existing.data.year, profile, false);
+    await putFieldRows(env, String(tmdbId), applied, Object.fromEntries(applied.map(field => [field, "csv"])));
+  }
+  return { applied, skipped: Object.keys(incoming).length - applied.length };
+}
+
 async function taskPermissionStillValid(env, task) {
   const permissionByType = {
     refresh_cards: "db_cards_bulk_refresh",
@@ -177,6 +212,9 @@ async function processOne(env, onlyTaskId = null, accountNo = null) {
         { movie: { id: Number(movieId) || movieId }, forceAll: true },
         null
       );
+      if (task.task_type === "create_cards") {
+        await applyGlobalCsvFieldsToProfile(env, movieId);
+      }
     } else if (task.task_type === "remove_external_import" || task.task_type === "delete_external_import") {
       if (payload.finalize) {
         await env.DB.prepare(

@@ -514,6 +514,8 @@ const SETTINGS = {
       commons: 90,
       // Tavily araştırma kaynaklı alanların saklanma süresidir (gün).
       tavily: 30,
+      // Disfilm kullanıcı puanları için kısa süreli toplu puan yenileme süresidir.
+      site: 30,
     },
     // Genel kaynak saklama süresini geçersiz kılan alan bazlı saklama süreleridir (gün).
     fieldOverridesDays: {
@@ -537,6 +539,58 @@ const SETTINGS = {
       maxBodyBytes: 20 * 1024 * 1024,
       // Tek toplu istekte işlenmesine izin verilen azami öğe sayısıdır.
       maxBatchItems: 100,
+    },
+  },
+
+  // Admin CSV içe aktarımı: başlıklar yalnızca burada tanımlanan tam eşleşmelerle kabul edilir.
+  // Alias listeleri fuzzy eşleştirme değildir; listedeki her değer ayrı ve birebir bir CSV başlığıdır.
+  csvImport: {
+    admin: {
+      maxChunkRows: 10000,
+      maxChunkBytes: 3500000,
+      maxTotalRows: Number.MAX_SAFE_INTEGER,
+      fields: [
+        { key: "imdb_id", required: false, headers: ["Const", "imdb_id", "IMDb ID"], type: "text", description: "IMDb kimliği" },
+        { key: "tmdb_id", required: false, headers: ["TMDB ID", "tmdb_id", "Tmdb Id"], type: "integer", description: "TMDB kimliği" },
+        { key: "title_original", required: false, headers: ["Original Title", "title_original", "original_title"], type: "text", description: "Özgün film adı" },
+        { key: "title_tr", required: false, headers: ["Title", "title_tr"], type: "text", description: "CSV başlığındaki yerelleştirilmiş film adı" },
+        { key: "year", required: false, headers: ["Year", "year"], type: "integer", description: "Yapım yılı" },
+        { key: "runtime", required: false, headers: ["Runtime", "Runtime (mins)", "Duration", "runtime"], type: "integer", description: "Dakika cinsinden süre" },
+        { key: "imdb_rating", required: false, headers: ["Imdb Rating", "IMDb Rating", "imdb_rating"], type: "number", description: "IMDb puanı" },
+        { key: "imdb_votes", required: false, headers: ["Num Votes", "imdb_votes"], type: "integer", description: "IMDb oy sayısı" },
+        { key: "genres", required: false, headers: ["Genres", "genres"], type: "list", description: "Türler" },
+        { key: "directors", required: false, headers: ["Directors", "directors"], type: "list", description: "Yönetmen adları" },
+        { key: "original_language", target: "original_language", source: "csv", required: false, headers: ["original_language"], type: "text", description: "Özgün dil kodu; movie_profiles.data_json.original_language alanına aktarılır", converter: "text", emptyPolicy: "preserve_existing", invalidPolicy: "preserve_existing" },
+        { key: "spoken_languages", target: "spoken_languages", source: "csv", required: false, headers: ["spoken_languages"], type: "list", description: "Konuşulan diller; virgülle ayrılır ve movie_profiles.data_json.spoken_languages alanına aktarılır", converter: "list", emptyPolicy: "preserve_existing", invalidPolicy: "preserve_existing" },
+        { key: "writers", target: "writers", source: "csv", required: false, headers: ["writers"], type: "list", description: "Senarist adları; virgülle ayrılır, adlar kimlik uydurulmadan kişi nesnesine dönüştürülür", converter: "list", emptyPolicy: "preserve_existing", invalidPolicy: "preserve_existing" },
+        { key: "cast_names", target: "cast", source: "csv", required: false, headers: ["cast_names"], type: "list", description: "Oyuncu adları; virgülle ayrılır, sıra korunur ve kimlik uydurulmadan kişi nesnesine dönüştürülür", converter: "list", emptyPolicy: "preserve_existing", invalidPolicy: "preserve_existing" },
+        { key: "overview", target: "overview", source: "csv", required: false, headers: ["overview"], type: "text", description: "Film özeti; movie_profiles.data_json.overview alanına aktarılır", converter: "text", emptyPolicy: "preserve_existing", invalidPolicy: "preserve_existing" },
+        { key: "keywords", target: "keywords", source: "csv", required: false, headers: ["keywords"], type: "list", description: "Anahtar kelimeler; virgülle ayrılır, taxonomy kimliği üretilmez", converter: "list", emptyPolicy: "preserve_existing", invalidPolicy: "preserve_existing" },
+        { key: "production_companies", target: "production_companies", source: "csv", required: false, headers: ["production_companies"], type: "list", description: "Yapım şirketleri; virgülle ayrılır ve dizi olarak saklanır", converter: "list", emptyPolicy: "preserve_existing", invalidPolicy: "preserve_existing" },
+        { key: "budget", target: "budget", source: "csv", required: false, headers: ["budget"], type: "number", description: "Bütçe; güvenli sayısal değer olarak saklanır", converter: "number", emptyPolicy: "preserve_existing", invalidPolicy: "preserve_existing" },
+        { key: "revenue", target: "revenue", source: "csv", required: false, headers: ["revenue"], type: "number", description: "Hasılat; güvenli sayısal değer olarak saklanır", converter: "number", emptyPolicy: "preserve_existing", invalidPolicy: "preserve_existing" },
+        { key: "adult", target: "adult", source: "csv", required: false, headers: ["adult"], type: "boolean", description: "Yalnızca tanınan açık boolean değerleri kabul edilir", converter: "boolean", emptyPolicy: "preserve_existing", invalidPolicy: "preserve_existing" },
+        { key: "poster_path", target: "poster_path", source: "csv", required: false, headers: ["poster_path"], type: "image_path", description: "Poster göreli yolu veya güvenli HTTPS görsel adresi", converter: "image_path", emptyPolicy: "preserve_existing", invalidPolicy: "preserve_existing" },
+        { key: "backdrop_path", target: "backdrop_path", source: "csv", required: false, headers: ["backdrop_path"], type: "image_path", description: "Arka plan göreli yolu veya güvenli HTTPS görsel adresi", converter: "image_path", emptyPolicy: "preserve_existing", invalidPolicy: "preserve_existing" },
+      ],
+      // Bu alanlar global_movies.data_json içinde saklanır. movie_profiles ve kişi/taksonomi tablolarına
+      // sahte kimlik üretmeden bağlanabilecek güvenilir eşleme bulunmadığından otomatik ID üretilmez.
+      storage: "global_movies.data_json", // Ham aktarım alanlarının ilk güvenli deposu; kart oluşturulurken mevcut profile hedef alanlara taşınır.
+      profileTarget: "movie_profiles.data_json",
+      emptyValuePolicy: "preserve_existing",
+      invalidValuePolicy: "preserve_existing",
+      listDelimiter: ",",
+      imagePathPolicy: "relative_path_or_https_url",
+      remote: {
+        maxFileBytes: 2147483648,
+        maxRangeBytes: 4194304,
+        requestTimeoutMs: 20000,
+        maxRedirects: 4,
+        requireVersionValidator: true,
+        allowedProtocol: "https:",
+        huggingFaceTokenEnv: "HF_TOKEN",
+        huggingFaceRepository: "VefaEser/film-kesif-data",
+      },
     },
   },
 

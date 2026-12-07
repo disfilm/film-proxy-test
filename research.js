@@ -1644,7 +1644,7 @@ export async function handleResearchStream(env, body, controller, signal) {
 }
 
 export async function handleMovieDetails(env, body, signal) {
-  const movie = body?.movie;
+  const movie = body?.movie && typeof body.movie === "object" ? { ...body.movie } : null;
 
   if (!movie || !movie.id) {
     throw Object.assign(new Error("movie gerekli"), { status: 400 });
@@ -1654,37 +1654,29 @@ export async function handleMovieDetails(env, body, signal) {
   const forceTaxonomy = body.forceTaxonomy === true;
   const aiInstruction = normalizeAiInstruction(body);
   const outputLanguage = normalizeOutputLanguage(body);
+  movie._uiLanguage = outputLanguage;
   const movieId = movieKey(movie);
 
   const existing = await getProfileRow(env, movieId);
   const fieldRows = await getFieldRows(env, movieId);
   const profile = existing?.data || {};
-  const adultFlagChanged = typeof movie.adult === "boolean" && profile.adult !== movie.adult;
+  const requestedOnlyFields = Array.isArray(body.onlyFields)
+    ? [...new Set(body.onlyFields.map(value => String(value || "").trim()).filter(value => FIELD_DEFS[value]))]
+    : null;
+  if (Array.isArray(body.onlyFields) && (!requestedOnlyFields || requestedOnlyFields.length !== body.onlyFields.length || !requestedOnlyFields.length)) {
+    throw Object.assign(new Error("Yenilenecek alan listesi geçersiz."), { status: 400 });
+  }
+  const targetedRefresh = Array.isArray(requestedOnlyFields);
+  const shouldSeed = field => !targetedRefresh || requestedOnlyFields.includes(field);
+  const adultFlagChanged = shouldSeed("adult") && typeof movie.adult === "boolean" && profile.adult !== movie.adult;
   if (adultFlagChanged) profile.adult = movie.adult;
 
-  if (!profile.vote_average && movie.vote_average != null) {
-    profile.vote_average = movie.vote_average;
-  }
-
-  if (!profile.vote_count && movie.vote_count != null) {
-    profile.vote_count = movie.vote_count;
-  }
-
-  if (!profile.overview && movie.overview) {
-    profile.overview = movie.overview;
-  }
-
-  if (profile.poster_path === undefined && movie.poster_path) {
-    profile.poster_path = movie.poster_path;
-  }
-
-  if (!profile.release_date && movie.release_date) {
-    profile.release_date = movie.release_date;
-  }
-
-  if (!profile.imdb_id && movie.imdb_id) {
-    profile.imdb_id = movie.imdb_id;
-  }
+  if (shouldSeed("vote_average") && !profile.vote_average && movie.vote_average != null) profile.vote_average = movie.vote_average;
+  if (shouldSeed("vote_count") && !profile.vote_count && movie.vote_count != null) profile.vote_count = movie.vote_count;
+  if (shouldSeed("overview") && !profile.overview && movie.overview) profile.overview = movie.overview;
+  if (shouldSeed("poster_path") && profile.poster_path === undefined && movie.poster_path) profile.poster_path = movie.poster_path;
+  if (shouldSeed("release_date") && !profile.release_date && movie.release_date) profile.release_date = movie.release_date;
+  if (shouldSeed("imdb_id") && !profile.imdb_id && movie.imdb_id) profile.imdb_id = movie.imdb_id;
 
   if (!movie.imdb_id && profile.imdb_id) {
     movie.imdb_id = profile.imdb_id;
@@ -1694,7 +1686,7 @@ export async function handleMovieDetails(env, body, signal) {
     movie.imdb_id = profile.imdbID;
   }
 
-  if (Array.isArray(movie.genre_ids) && movie.genre_ids.length) {
+  if (shouldSeed("genres_ids") && Array.isArray(movie.genre_ids) && movie.genre_ids.length) {
     const pg = Array.isArray(profile.genres_ids)
       ? profile.genres_ids
       : [];
@@ -1710,14 +1702,14 @@ export async function handleMovieDetails(env, body, signal) {
     });
   }
 
-  const fmCache = await getFilmmapCache(env, movieId);
-  const mtCache = await getMetatakeExtendedCache(env, movieId);
+  const fmCache = targetedRefresh ? [] : await getFilmmapCache(env, movieId);
+  const mtCache = targetedRefresh ? null : await getMetatakeExtendedCache(env, movieId);
 
   let metatakeLocations = null;
   let filmmapLocationsList = fmCache || [];
   let mt = mtCache;
 
-  if (!fmCache || !mtCache) {
+  if (!targetedRefresh && (!fmCache || !mtCache)) {
     const tasks = [];
 
     if (!fmCache) {
@@ -1749,6 +1741,77 @@ export async function handleMovieDetails(env, body, signal) {
   }
 
   let dirty = adultFlagChanged;
+  const sourceErrors = [];
+  const targetedSourceCovered = new Set();
+  if (targetedRefresh && requestedOnlyFields.includes("site_rating")) targetedSourceCovered.add("site_rating");
+  if (targetedRefresh && requestedOnlyFields.includes("site_rating_count")) targetedSourceCovered.add("site_rating_count");
+
+  if (targetedRefresh) {
+    const wikidataFields = ["original_work", "filming_locations", "filming_countries", "awards_ids", "nominated_ids"];
+    const requestedWiki = requestedOnlyFields.filter(field => wikidataFields.includes(field));
+    if (requestedWiki.length) {
+      const wikiResults = await wikidataBatch(env, [movie], signal);
+      const rec = wikiResults.get(String(movie.id));
+      const map = { original_work: rec?.originalWork, filming_locations: rec?.filmingLocations, filming_countries: rec?.filmingCountries, awards_ids: rec?.awards, nominated_ids: rec?.nominations };
+      const fields = [];
+      for (const field of requestedWiki) {
+        const value = map[field];
+        if (value != null && value !== "" && (!Array.isArray(value) || value.length)) { profile[field] = value; fields.push(field); targetedSourceCovered.add(field); }
+      }
+      if (fields.length) {
+        dirty = true;
+        await putFieldRows(env, movieId, fields, Object.fromEntries(fields.map(field => [field, "wikidata"])), Object.fromEntries(fields.map(field => [field, CONFIDENCE.WIKIDATA])));
+      }
+    }
+
+    if (requestedOnlyFields.includes("filmmap_locations")) {
+      try {
+        const result = await filmmapLocations(env, movie, signal);
+        if (Array.isArray(result?.locations) && result.locations.length) {
+          profile.filmmap_locations = result.locations; dirty = true; targetedSourceCovered.add("filmmap_locations");
+          await putFieldRows(env, movieId, ["filmmap_locations"], { filmmap_locations: "filmmap" }, { filmmap_locations: CONFIDENCE.STATIC });
+        } else if (result?.error) sourceErrors.push({ source: "filmmap", error: String(result.error).slice(0, 240) });
+      } catch (error) { sourceErrors.push({ source: "filmmap", error: String(error?.message || error).slice(0, 240) }); }
+    }
+
+    const metatakeFields = ["story_locations", "related_films", "related_films_detail", "location_count", "metatake_locations", "metatake_confidence"];
+    const requestedMeta = requestedOnlyFields.filter(field => metatakeFields.includes(field));
+    if (requestedMeta.length) {
+      try {
+        const result = await metatakeExtended(env, movie, signal);
+        if (result) {
+          const map = {
+            story_locations: result.narrative_setting,
+            related_films: result.kindred_films,
+            related_films_detail: result.kindred_full,
+            location_count: Array.isArray(result.locations) && result.locations.length ? result.locations.length : null,
+            metatake_locations: result.locations,
+            metatake_confidence: result.confidence
+          };
+          const fields = [];
+          for (const field of requestedMeta) {
+            const value = map[field];
+            if (value != null && value !== "" && (!Array.isArray(value) || value.length)) { profile[field] = value; fields.push(field); targetedSourceCovered.add(field); }
+          }
+          if (fields.length) {
+            dirty = true;
+            await putFieldRows(env, movieId, fields, Object.fromEntries(fields.map(field => [field, "metatake"])), Object.fromEntries(fields.map(field => [field, CONFIDENCE.STATIC])));
+          }
+        }
+      } catch (error) { sourceErrors.push({ source: "metatake", error: String(error?.message || error).slice(0, 240) }); }
+    }
+
+    if (requestedOnlyFields.includes("streaming_custom_results")) {
+      const fieldOptions = body.fieldOptions && typeof body.fieldOptions === "object" ? body.fieldOptions : {};
+      const platforms = Array.isArray(fieldOptions.platforms) ? fieldOptions.platforms.map(value => String(value || "").trim()).filter(value => value.length >= 2 && value.length <= 100).slice(0, 20) : [];
+      if (!platforms.length) throw Object.assign(new Error("Özel platform alanını yenilemek için arama filtresinde en az bir özel platform seçin."), { status: 400 });
+      const result = await enrichCustomStreaming(env, movie, platforms, fieldOptions.useAI !== false, signal);
+      if (Array.isArray(result) && result.length) {
+        profile.streaming_custom_results = result; dirty = true; targetedSourceCovered.add("streaming_custom_results");
+        await putFieldRows(env, movieId, ["streaming_custom_results"], { streaming_custom_results: "tavily" }, { streaming_custom_results: CONFIDENCE.STATIC });
+      }
+    }
+  }
 
   if (
     filmmapLocationsList?.length &&
@@ -1809,7 +1872,9 @@ export async function handleMovieDetails(env, body, signal) {
     }
   }
 
-  const stale = findStaleFields(profile, fieldRows, forceAll);
+  const stale = targetedRefresh
+    ? requestedOnlyFields.filter(field => !targetedSourceCovered.has(field))
+    : findStaleFields(profile, fieldRows, forceAll);
 
   const staleDet = stale.filter(
     f => FIELD_DEFS[f]?.source !== "llm"
@@ -1823,8 +1888,6 @@ export async function handleMovieDetails(env, body, signal) {
     f => FIELD_DEFS[f]?.source === "llm"
   );
 
-  const sourceErrors = [];
-
   if (staleDet.length) {
     const classic = await enrichClassic(
       env,
@@ -1832,15 +1895,44 @@ export async function handleMovieDetails(env, body, signal) {
       staleDet,
       signal
     );
+    const mdblistRatingFields = ["rotten_tomatoes_tomatometer","rotten_tomatoes_popcornmeter","metacritic_metascore","metacritic_user_score","letterboxd","trakt","rogerebert"];
+    const mdblistDirectFields = ["mdblist_ratings","parents_guide","awards_won","awards_nominated","reviews","formats","justwatch","release_dates_digital","release_dates_physical"];
+    const requestedMDBFields = targetedRefresh ? requestedOnlyFields.filter(field => mdblistRatingFields.includes(field) || mdblistDirectFields.includes(field)) : [];
+    if (requestedMDBFields.length && classic.updates?.mdblist) {
+      const fresh = classic.updates.mdblist;
+      const current = profile.mdblist || {};
+      const next = { ...current };
+      for (const field of requestedMDBFields) {
+        if (mdblistRatingFields.includes(field) || field === "mdblist_ratings") {
+          next.ratings = { ...(current.ratings || {}), ...(field === "mdblist_ratings" ? { ...(fresh.ratings || {}) } : { [field]: Object.prototype.hasOwnProperty.call(fresh.ratings || {}, field) ? fresh.ratings[field] : null }) };
+        } else if (field === "release_dates_digital" || field === "release_dates_physical") {
+          const key = field.endsWith("digital") ? "digital" : "physical";
+          next.release_dates = { ...(current.release_dates || {}), [key]: fresh.release_dates?.[key] ?? null };
+        } else {
+          next[field] = Object.prototype.hasOwnProperty.call(fresh, field) ? fresh[field] : null;
+        }
+        targetedSourceCovered.add(field);
+      }
+      profile.mdblist = next;
+      dirty = true;
+      await putFieldRows(env, movieId, requestedMDBFields, Object.fromEntries(requestedMDBFields.map(field => [field, "mdblist"])), Object.fromEntries(requestedMDBFields.map(field => [field, CONFIDENCE.STATIC])));
+    }
 
-    Object.assign(profile, classic.updates);
+    const classicUpdates = targetedRefresh
+      ? Object.fromEntries(Object.entries(classic.updates || {}).filter(([field]) => requestedOnlyFields.includes(field) || (field.startsWith("overview_") && requestedOnlyFields.includes("overview")) || (field === "omdb_ratings" && requestedOnlyFields.some(target => target === "imdbRating" || target === "imdbVotes"))))
+      : (classic.updates || {});
+    Object.assign(profile, classicUpdates);
+    if (targetedRefresh && classic.updates?.omdb_ratings) {
+      const checkedOMDbFields = requestedOnlyFields.filter(field => (field === "imdbRating" || field === "imdbVotes") && profile[field] == null);
+      if (checkedOMDbFields.length) await putFieldRows(env, movieId, checkedOMDbFields, Object.fromEntries(checkedOMDbFields.map(field => [field, "omdb"])), Object.fromEntries(checkedOMDbFields.map(field => [field, CONFIDENCE.STATIC])));
+    }
 
     if (classic.errors?.length) {
       sourceErrors.push(...classic.errors);
     }
 
     const covered = [...classic.covered].filter(
-      f => profile[f] !== undefined && profile[f] !== null
+      f => (!targetedRefresh || requestedOnlyFields.includes(f)) && profile[f] !== undefined && profile[f] !== null
     );
 
     if (covered.length) dirty = true;
@@ -1856,7 +1948,7 @@ export async function handleMovieDetails(env, body, signal) {
       movieId,
       covered,
       Object.fromEntries(
-        covered.map(f => [f, FIELD_DEFS[f]?.source || "unknown"])
+        covered.map(f => [f, f === "actor_count" && classic.updates.actor_count_source ? (classic.updates.actor_count_source === "mdblist_keyword_tag" ? "mdblist" : classic.updates.actor_count_source) : (FIELD_DEFS[f]?.source || "unknown")])
       ),
       confLookup
     );
@@ -2031,7 +2123,7 @@ export async function handleMovieDetails(env, body, signal) {
     }
   }
 
-  if (profile.dialogue_density_subtitle == null || forceAll) {
+  if ((!targetedRefresh || requestedOnlyFields.includes("dialogue_density_subtitle")) && (profile.dialogue_density_subtitle == null || forceAll || targetedRefresh)) {
     let subtitleResult = null;
 
     try {
@@ -2125,6 +2217,11 @@ export async function handleMovieDetails(env, body, signal) {
 
   merged.dialogue_density_subtitle =
     profile.dialogue_density_subtitle ?? null;
+
+  try {
+    const finalFieldRows = await getFieldRows(env, movieId);
+    merged._field_sources = Object.fromEntries((finalFieldRows || []).map(row => [row.field, row.source || "unknown"]));
+  } catch { merged._field_sources = {}; }
 
   try {
     const sr = await getSiteRatingForMovie(env, {

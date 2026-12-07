@@ -3,12 +3,19 @@
 import { getCurrentUserWithAdminBridge } from "./auth.js";
 import { processAdminTaskQueue } from "./admin-task-queue.js";
 import SETTINGS from "./settings.js";
+import { inspectRemoteCsv, fetchRemoteCsvRange } from "./remote-csv.js";
+import { createHash } from "node:crypto";
 
 // === CORS: sadece method + header. Origin ve Credentials index.js son katmanı tarafından eklenir. ===
 const CORS = { "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS", "Access-Control-Allow-Headers": "Content-Type,Authorization" };
 function jsonRes(data, status = 200) { return new Response(JSON.stringify(data), { status, headers: { ...CORS, "Content-Type": "application/json; charset=utf-8" } }); }
 function jsonErr(msg, status = 500) { return jsonRes({ error: String(msg) }, status); }
 function safeJSON(t, fb = null) { try { return JSON.parse(t); } catch { return fb; } }
+function stableJSON(value) {
+  if (Array.isArray(value)) return `[${value.map(stableJSON).join(",")}]`;
+  if (value && typeof value === "object") return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stableJSON(value[key])}`).join(",")}}`;
+  return JSON.stringify(value);
+}
 
 async function requireAdmin(env, request) {
   const sess = await getCurrentUserWithAdminBridge(env, request);
@@ -147,14 +154,100 @@ function _globalMovieId(row) {
   if (Number.isFinite(tmdb)) return "tmdb:" + tmdb;
   return "row:" + _globalRowHash(String(row.title_original || row.title || "") + "|" + String(row.year || ""));
 }
+function _csvNonEmpty(value) {
+  if (value == null) return false;
+  if (typeof value === "string") return value.trim() !== "";
+  if (Array.isArray(value)) return value.length > 0;
+  return true;
+}
+function _csvConvert(value, type) {
+  if (!_csvNonEmpty(value)) return { present: false };
+  if (type === "text") return { present: true, value: String(value).trim() };
+  if (type === "list") {
+    const values = Array.isArray(value) ? value : String(value).split(",");
+    const list = values.map(v => String(v ?? "").trim()).filter(Boolean);
+    return list.length ? { present: true, value: list } : { present: false };
+  }
+  if (type === "image_path") {
+    const normalized = String(value).trim();
+    if (!normalized) return { present: false };
+    if (/^https:\/\//i.test(normalized)) {
+      try { const parsed = new URL(normalized); if (parsed.username || parsed.password) return { present: false }; return { present: true, value: parsed.href }; } catch { return { present: false }; }
+    }
+    if (!normalized.startsWith("/") || normalized.startsWith("//") || normalized.includes("\\") || normalized.split("/").includes("..")) return { present: false };
+    return { present: true, value: normalized };
+  }
+  if (type === "boolean") {
+    if (typeof value === "boolean") return { present: true, value };
+    const normalized = String(value).trim().toLowerCase();
+    if (["true", "1", "yes", "y", "evet"].includes(normalized)) return { present: true, value: true };
+    if (["false", "0", "no", "n", "hayır", "hayir"].includes(normalized)) return { present: true, value: false };
+    return { present: false };
+  }
+  if (type === "integer" || type === "number") {
+    const normalized = typeof value === "number" ? value : Number(String(value).trim().replace(/,/g, ""));
+    if (!Number.isFinite(normalized) || (type === "integer" && !Number.isSafeInteger(normalized))) return { present: false };
+    return { present: true, value: normalized };
+  }
+  return { present: false };
+}
+export function normalizeAdminCsvRow(input) {
+  const row = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+  const raw = row._raw_csv && typeof row._raw_csv === "object" ? row._raw_csv : row;
+  const config = SETTINGS.csvImport?.admin;
+  const normalized = {};
+  const cleanRaw = {};
+  const csvErrors = [];
+  for (const field of config?.fields || []) {
+    let value;
+    let sourceHeader = null;
+    let blankHeader = null;
+    let found = false;
+    for (const header of field.headers || []) {
+      if (!Object.prototype.hasOwnProperty.call(raw, header)) continue;
+      if (_csvNonEmpty(raw[header])) { value = raw[header]; sourceHeader = header; found = true; break; }
+      if (blankHeader == null) blankHeader = header;
+    }
+    if (!found && blankHeader != null) { value = raw[blankHeader]; sourceHeader = blankHeader; found = true; }
+    if (!found && Object.prototype.hasOwnProperty.call(row, field.key)) { value = row[field.key]; found = true; }
+    if (!found) continue;
+    if (!_csvNonEmpty(value)) {
+      if (field.emptyPolicy === "clear") normalized[field.key] = null;
+      continue;
+    }
+    const converted = _csvConvert(value, field.converter || field.type);
+    if (converted.present) {
+      normalized[field.key] = converted.value;
+      if (sourceHeader) cleanRaw[sourceHeader] = raw[sourceHeader];
+    } else if (field.invalidPolicy === "clear") {
+      normalized[field.key] = null;
+    } else {
+      csvErrors.push({ field: field.key, header: sourceHeader || field.key, reason: "invalid_value" });
+    }
+  }
+  return { ...normalized, _raw_csv: cleanRaw, _csv_errors: csvErrors };
+}
+export function getAdminCsvHeaderReview(headers = []) {
+  const fields = SETTINGS.csvImport?.admin?.fields || [];
+  const accepted = new Set(fields.flatMap(field => field.headers || []));
+  const incoming = [...new Set((headers || []).map(value => String(value)))];
+  const matching = incoming.filter(header => accepted.has(header));
+  const unknown = incoming.filter(header => !accepted.has(header));
+  const missing = fields.filter(field => !(field.headers || []).some(header => incoming.includes(header))).map(field => ({ key: field.key, description: field.description, headers: field.headers }));
+  return { matching, missing, unknown, fields: fields.map(({ key, target, source, headers: names, type, converter, description, required, emptyPolicy, invalidPolicy }) => ({ key, target: target || key, source: source || "catalog", headers: names, type, converter: converter || type, description, required: !!required, emptyPolicy: emptyPolicy || "preserve_existing", invalidPolicy: invalidPolicy || "preserve_existing" })) };
+}
+
 async function _upsertGlobalRows(env, rows, dataset, revision, atomicTail = null) {
   const now = Math.floor(Date.now() / 1000);
   const stmts = [];
+  let skipped = 0;
+  let invalidFields = 0;
   for (const row of rows) {
     const imdb = _cleanImdb(row.imdb_id || row.Const || row.imdbId);
     const tmdb = parseInt(row.tmdb_id || row.tmdbId);
     const movieId = _globalMovieId(row);
     const titleOriginal = String(row.title_original || row.original_title || row.title || "").trim();
+    if (!imdb && !Number.isFinite(tmdb) && !titleOriginal) { skipped++; continue; }
     const titleTr = String(row.title_tr || row.title || "").trim();
     const year = parseInt(row.year) || null;
     const runtime = parseInt(row.runtime) || null;
@@ -162,7 +255,10 @@ async function _upsertGlobalRows(env, rows, dataset, revision, atomicTail = null
     const imdbVotes = parseInt(String(row.imdb_votes || row.imdbVotes || "").replace(/[^\d]/g, "")) || null;
     const genres = Array.isArray(row.genres) ? row.genres.join(", ") : String(row.genres || "");
     const directors = Array.isArray(row.directors) ? row.directors.join(", ") : String(row.directors || "");
-    const dataJson = JSON.stringify({ ...row, _raw_csv: row._raw_csv || row });
+    const normalizedRow = normalizeAdminCsvRow(row);
+    invalidFields += normalizedRow._csv_errors?.length || 0;
+    const cleanNormalized = Object.fromEntries(Object.entries(normalizedRow).filter(([key]) => key !== "_csv_errors"));
+    const dataJson = JSON.stringify(cleanNormalized);
     const rowHash = _globalRowHash(`${imdb}|${titleOriginal}|${year}|${dataset}|${revision || ""}`);
     stmts.push(env.DB.prepare(
       `INSERT INTO global_movies (movie_id, imdb_id, tmdb_id, title_original, title_tr, year, runtime, imdb_rating, imdb_votes, genres, directors, source_dataset, source_revision, source_row_hash, data_json, created_at, updated_at)
@@ -181,18 +277,20 @@ async function _upsertGlobalRows(env, rows, dataset, revision, atomicTail = null
          source_dataset = excluded.source_dataset,
          source_revision = excluded.source_revision,
          source_row_hash = excluded.source_row_hash,
-         data_json = excluded.data_json,
+         data_json = json_patch(COALESCE(global_movies.data_json, '{}'), excluded.data_json),
          updated_at = excluded.updated_at`
     ).bind(movieId, imdb || null, Number.isFinite(tmdb) ? tmdb : null, titleOriginal || null, titleTr || null, year, runtime, imdbRating, imdbVotes, genres || null, directors || null, dataset, revision || null, rowHash, dataJson, now, now));
   }
   if (atomicTail) {
-    const tail = typeof atomicTail === "function" ? atomicTail({ inserted: rows.length, updated: 0, skipped: 0 }) : atomicTail;
+    const tail = typeof atomicTail === "function" ? atomicTail({ inserted: stmts.length, updated: 0, skipped, invalidFields }) : atomicTail;
     await env.DB.batch([...stmts, ...tail]);
   } else {
     for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
   }
-  return { inserted: rows.length, updated: 0, skipped: 0 };
+  return { inserted: stmts.length, updated: 0, skipped, invalidFields };
 }
+
+export { _upsertGlobalRows };
 
 export async function handleAdmin(request, env, ctx) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
@@ -1289,12 +1387,32 @@ export async function handleAdmin(request, env, ctx) {
     // TURSO TOPLU GÖREVLERİ SONU
     // ============================================================
 
+    if (path === "/hf-import/remote/inspect" && request.method === "POST") {
+      let body;
+      try { body = await request.json(); } catch { return jsonErr("Geçersiz JSON", 400); }
+      try { return jsonRes(await inspectRemoteCsv(env, body)); }
+      catch (error) { return jsonErr(error.message || "Uzak CSV adresi incelenemedi.", error.status || 400); }
+    }
+
+    if (path === "/hf-import/remote/range" && request.method === "POST") {
+      let body;
+      try { body = await request.json(); } catch { return jsonErr("Geçersiz JSON", 400); }
+      try { return jsonRes(await fetchRemoteCsvRange(env, body)); }
+      catch (error) { return jsonErr(error.message || "Uzak CSV parçası alınamadı.", error.status || 400); }
+    }
+
+    if (path === "/hf-import/schema" && request.method === "GET") {
+      const schema = SETTINGS.csvImport?.admin || { fields: [], maxChunkRows: 10000, maxChunkBytes: 3500000 };
+      return jsonRes({ ok: true, schema, headerReview: getAdminCsvHeaderReview(url.searchParams.getAll("header")) });
+    }
+
     if (path === "/hf-import/file/sessions" && request.method === "GET") {
       const { results } = await env.DB.prepare(`
-        SELECT id, file_hash, file_name, source_dataset, total_rows, next_row,
-               inserted_rows, status, created_at, updated_at, finished_at
-        FROM csv_import_sessions
-        WHERE owner_type='admin' AND owner_id=?
+        SELECT s.id, s.file_hash, s.file_name, s.source_dataset, s.total_rows, s.next_row,
+               s.inserted_rows, s.skipped_rows, s.invalid_fields, s.error_log, s.status, s.created_at, s.updated_at, s.finished_at,
+               (SELECT MAX(c.created_at) FROM csv_import_session_chunks c WHERE c.session_id=s.id) AS last_success_at
+        FROM csv_import_sessions s
+        WHERE s.owner_type='admin' AND s.owner_id=?
         ORDER BY updated_at DESC LIMIT 25
       `).bind(sess.user_id).all();
 
@@ -1325,7 +1443,17 @@ export async function handleAdmin(request, env, ctx) {
         return jsonErr("CSV satır sayısı geçersiz; pozitif ve güvenli bir tam sayı olmalı", 400);
       }
 
-      const dataset = String(body.fileName || "admin-upload.csv").slice(0, 255);
+      const headers = Array.isArray(body.headers) ? body.headers.map(value => String(value)) : [];
+      if (!headers.length) return jsonErr("CSV başlıkları gerekli; ortak CSV sütun doğrulaması için headers dizisini gönderin.", 400);
+      const headerReview = getAdminCsvHeaderReview(headers);
+      if ((!headerReview.matching.length || headerReview.unknown.length || headerReview.missing.length) && body.confirmMatchingOnly !== true) return jsonRes({ ok: false, reviewRequired: true, headerReview }, 409);
+      if (!headerReview.matching.length) return jsonErr("CSV içinde tanınan hiçbir sütun yok.", 400);
+
+      const fileName = String(body.fileName || "admin-upload.csv").slice(0, 255);
+      const sourceUrlIdentity = String(body.sourceUrlIdentity || "").trim();
+      if (sourceUrlIdentity && !/^[a-f0-9]{64}$/i.test(sourceUrlIdentity)) return jsonErr("Uzak URL kimliği geçersiz", 400);
+      const dataset = sourceUrlIdentity ? `remote:${sourceUrlIdentity.toLowerCase()}` : String(body.sourceDataset || fileName).slice(0, 255);
+      const sourceRevision = String(body.sourceRevision || "").slice(0, 120) || null;
       const nowTs = now();
       const id = `acsv_${sess.user_id}_${fileHash.slice(0, 20)}`;
 
@@ -1336,9 +1464,9 @@ export async function handleAdmin(request, env, ctx) {
           id,
           sess.user_id,
           fileHash,
+          fileName,
           dataset,
-          dataset,
-          String(body.sourceRevision || "").slice(0, 120) || null,
+          sourceRevision,
           totalRows,
           nowTs,
           nowTs
@@ -1351,6 +1479,9 @@ export async function handleAdmin(request, env, ctx) {
       if (!session) return jsonErr("Aktarım kaydı oluşturulamadı", 500);
       if (Number(session.total_rows) !== totalRows) {
         return jsonErr("Aynı dosya parmak izi farklı satır sayısıyla geldi", 409);
+      }
+      if (sourceUrlIdentity && (String(session.source_dataset || "") !== dataset || String(session.source_revision || "") !== String(sourceRevision || ""))) {
+        return jsonErr("Uzak CSV URL kimliği veya sürümü önceki oturumla uyuşmuyor; eski imleç kullanılamaz.", 409);
       }
 
       if (fileBytes && Number(session.file_bytes || 0) === 0) {
@@ -1400,10 +1531,14 @@ export async function handleAdmin(request, env, ctx) {
         !Number.isSafeInteger(startRow) ||
         startRow < 0 ||
         !rows.length ||
-        rows.length > 10000
+        rows.length > Number(SETTINGS.csvImport?.admin?.maxChunkRows || 10000)
       ) {
-        return jsonErr("CSV parçası geçersiz (en fazla 10.000 satır)", 400);
+        return jsonErr(`CSV parçası geçersiz (en fazla ${Number(SETTINGS.csvImport?.admin?.maxChunkRows || 10000).toLocaleString("tr-TR")} satır)`, 400);
       }
+      const chunkHeaders = rows[0]?._raw_csv && typeof rows[0]._raw_csv === "object" ? Object.keys(rows[0]._raw_csv) : Object.keys(rows[0] || {});
+      const chunkReview = getAdminCsvHeaderReview(chunkHeaders);
+      if ((!chunkReview.matching.length || chunkReview.unknown.length || chunkReview.missing.length) && body.confirmMatchingOnly !== true) return jsonRes({ ok: false, reviewRequired: true, headerReview: chunkReview }, 409);
+      if (!chunkReview.matching.length) return jsonErr("Chunk içinde tanınan CSV sütunu yok.", 400);
 
       const session = await env.DB.prepare(
         "SELECT * FROM csv_import_sessions WHERE id=? AND owner_type='admin' AND owner_id=?"
@@ -1449,10 +1584,12 @@ export async function handleAdmin(request, env, ctx) {
         counts => [
           env.DB.prepare(`INSERT INTO csv_import_session_chunks (session_id, chunk_index, start_row, end_row, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
             .bind(sessionId, chunkIndex, startRow, endRow, JSON.stringify(counts), nowTs),
-          env.DB.prepare(`UPDATE csv_import_sessions SET next_row=?, inserted_rows=inserted_rows+?, status=?, updated_at=?, finished_at=? WHERE id=? AND status='running'`)
+          env.DB.prepare(`UPDATE csv_import_sessions SET next_row=?, inserted_rows=inserted_rows+?, skipped_rows=skipped_rows+?, invalid_fields=invalid_fields+?, error_log=NULL, status=?, updated_at=?, finished_at=? WHERE id=? AND status='running'`)
             .bind(
               endRow,
               counts.inserted,
+              counts.skipped,
+              counts.invalidFields,
               endRow >= Number(session.total_rows) ? "completed" : "running",
               nowTs,
               endRow >= Number(session.total_rows) ? nowTs : null,
@@ -1473,6 +1610,16 @@ export async function handleAdmin(request, env, ctx) {
         status: updated.status,
         session: updated
       });
+    }
+
+    if (path === "/hf-import/file/error" && request.method === "POST") {
+      let body;
+      try { body = await request.json(); } catch { return jsonErr("Geçersiz JSON", 400); }
+      const id = String(body.sessionId || "");
+      const message = String(body.error || "Aktarım hatası").replace(/[\r\n]+/g, " ").slice(0, 1000);
+      await env.DB.prepare("UPDATE csv_import_sessions SET error_log=?, updated_at=? WHERE id=? AND owner_type='admin' AND owner_id=? AND status IN ('pending','running','stopped')")
+        .bind(message, now(), id, sess.user_id).run();
+      return jsonRes({ ok: true });
     }
 
     if (path === "/hf-import/file/stop" && request.method === "POST") {
@@ -1516,7 +1663,8 @@ export async function handleAdmin(request, env, ctx) {
       if (!id) return jsonErr("id gerekli", 400);
 
       const session = await env.DB.prepare(
-        "SELECT * FROM csv_import_sessions WHERE id=? AND owner_type='admin' AND owner_id=?"
+        `SELECT s.*, (SELECT MAX(c.created_at) FROM csv_import_session_chunks c WHERE c.session_id=s.id) AS last_success_at
+         FROM csv_import_sessions s WHERE s.id=? AND s.owner_type='admin' AND s.owner_id=?`
       ).bind(id, sess.user_id).first();
 
       if (!session) return jsonErr("Aktarım bulunamadı", 404);
@@ -1533,20 +1681,32 @@ export async function handleAdmin(request, env, ctx) {
 
       const sourceDataset = String(body.sourceDataset || "").trim();
       if (!sourceDataset) return jsonErr("sourceDataset gerekli", 400);
+      const totalChunks = Number(body.totalChunks);
+      const totalRows = body.totalRows == null ? null : Number(body.totalRows);
+      if (!Number.isSafeInteger(totalChunks) || totalChunks < 1) return jsonErr("totalChunks pozitif ve güvenli bir tam sayı olmalı", 400);
+      if (totalRows != null && (!Number.isSafeInteger(totalRows) || totalRows < 1)) return jsonErr("totalRows pozitif ve güvenli bir tam sayı olmalı", 400);
+      const headers = Array.isArray(body.headers) ? body.headers.map(value => String(value)) : [];
+      if (!headers.length) return jsonErr("CSV başlıkları gerekli; ortak CSV sütun doğrulaması için headers dizisini gönderin.", 400);
+      const headerReview = getAdminCsvHeaderReview(headers);
+      if ((!headerReview.matching.length || headerReview.unknown.length || headerReview.missing.length) && body.confirmMatchingOnly !== true) {
+        return jsonRes({ ok: false, reviewRequired: true, headerReview }, 409);
+      }
+      if (!headerReview.matching.length) return jsonErr("CSV içinde tanınan hiçbir sütun yok; aktarım başlatılamaz.", 400);
 
       const jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const nowTs = now();
 
       await env.DB.prepare(
-        `INSERT INTO import_jobs (id, admin_user_id, source_dataset, source_revision, source_total_rows, source_total_chunks, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+        `INSERT INTO import_jobs (id, admin_user_id, source_dataset, source_revision, source_total_rows, source_total_chunks, header_confirmed, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
       ).bind(
         jobId,
         sess.user_id,
         sourceDataset,
         String(body.sourceRevision || "").trim() || null,
-        Number.isFinite(parseInt(body.totalRows)) ? parseInt(body.totalRows) : null,
-        Number.isFinite(parseInt(body.totalChunks)) ? parseInt(body.totalChunks) : null,
+        totalRows,
+        totalChunks,
+        body.confirmMatchingOnly === true ? 1 : 0,
         nowTs,
         nowTs
       ).run();
@@ -1564,52 +1724,54 @@ export async function handleAdmin(request, env, ctx) {
 
       const jobId = String(body.jobId || "").trim();
       const rows = Array.isArray(body.rows) ? body.rows : [];
-
       if (!jobId) return jsonErr("jobId gerekli", 400);
       if (!rows.length) return jsonErr("rows boş", 400);
-      if (rows.length > 10000) return jsonErr("Tek chunk en fazla 10.000 satır olabilir", 400);
+      if (rows.length > Number(SETTINGS.csvImport?.admin?.maxChunkRows || 10000)) return jsonErr(`Tek chunk en fazla ${Number(SETTINGS.csvImport?.admin?.maxChunkRows || 10000).toLocaleString("tr-TR")} satır olabilir`, 400);
 
-      const job = await env.DB.prepare(
-        "SELECT * FROM import_jobs WHERE id = ?"
-      ).bind(jobId).first();
-
+      const job = await env.DB.prepare("SELECT * FROM import_jobs WHERE id = ? AND admin_user_id=?").bind(jobId, sess.user_id).first();
       if (!job) return jsonErr("Import job bulunamadı", 404);
-      if (job.status === "completed" || job.status === "cancelled") {
-        return jsonErr("Bu job artık kapalı", 409);
+      if (!Number.isSafeInteger(Number(job.source_total_chunks)) || Number(job.source_total_chunks) < 1) return jsonErr("Import job geçersiz: totalChunks eksik. Eski job'ı sürdürmeyin; doğru toplam chunk sayısıyla yeniden başlatın.", 409);
+      if (["completed", "cancelled"].includes(job.status)) return jsonErr("Bu job artık kapalı", 409);
+      if (Number(job.completed_chunks || 0) >= Number(job.source_total_chunks)) return jsonErr("Bu job için tanımlanan tüm chunk'lar tamamlanmış.", 409);
+
+      const chunkHeaders = rows[0]?._raw_csv && typeof rows[0]._raw_csv === "object" ? Object.keys(rows[0]._raw_csv) : Object.keys(rows[0] || {});
+      const chunkReview = getAdminCsvHeaderReview(chunkHeaders);
+      if ((!chunkReview.matching.length || chunkReview.unknown.length || chunkReview.missing.length) && job.header_confirmed !== 1 && body.confirmMatchingOnly !== true) return jsonRes({ ok: false, reviewRequired: true, headerReview: chunkReview }, 409);
+      if (!chunkReview.matching.length) return jsonErr("Chunk içinde tanınan CSV sütunu yok.", 400);
+
+      const chunkIndex = body.chunkIndex == null ? Number(job.completed_chunks || 0) : Number(body.chunkIndex);
+      if (!Number.isSafeInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= Number(job.source_total_chunks)) return jsonErr("chunkIndex geçersiz", 400);
+      const chunkHash = createHash("sha256").update(stableJSON({ chunkIndex, rows })).digest("hex");
+      const prior = await env.DB.prepare("SELECT result_json, chunk_hash FROM import_job_chunks WHERE job_id=? AND chunk_index=?").bind(jobId, chunkIndex).first();
+      if (prior) {
+        if (prior.chunk_hash !== chunkHash) return jsonErr("Aynı chunkIndex farklı içerikle yeniden gönderildi; veri bütünlüğü için reddedildi.", 409);
+        const current = await env.DB.prepare("SELECT * FROM import_jobs WHERE id=?").bind(jobId).first();
+        return jsonRes({ ok: true, ...safeJSON(prior.result_json, {}), duplicate: true, chunkIndex, job: current });
       }
+      if (chunkIndex !== Number(job.completed_chunks || 0)) return jsonErr(`Chunk sırası uyuşmuyor; beklenen ${job.completed_chunks}, gelen ${chunkIndex}`, 409);
 
-      const res = await _upsertGlobalRows(
-        env,
-        rows,
-        job.source_dataset,
-        job.source_revision
-      );
-
-      const newCompleted = (job.completed_chunks || 0) + 1;
-      const status = job.source_total_chunks && newCompleted >= job.source_total_chunks
-        ? "completed"
-        : "running";
-
-      const finishedAt = status === "completed" ? now() : null;
-
-      await env.DB.prepare(
-        `UPDATE import_jobs SET completed_chunks = ?, inserted_rows = inserted_rows + ?, status = ?, updated_at = ?, finished_at = COALESCE(?, finished_at) WHERE id = ?`
-      ).bind(
-        newCompleted,
-        res.inserted,
-        status,
-        now(),
-        finishedAt,
-        jobId
-      ).run();
-
-      return jsonRes({
-        ok: true,
-        jobId,
-        completedChunks: newCompleted,
-        insertedRows: res.inserted,
-        status
-      });
+      const nowTs = now();
+      try {
+        const result = await _upsertGlobalRows(env, rows, job.source_dataset, job.source_revision);
+        const newCompleted = Number(job.completed_chunks || 0) + 1;
+        const status = newCompleted >= Number(job.source_total_chunks) ? "completed" : "running";
+        const finishedAt = status === "completed" ? nowTs : null;
+        const resultJson = JSON.stringify({ inserted: result.inserted, updated: result.updated, skipped: result.skipped, invalidFields: result.invalidFields, chunkIndex });
+        await env.DB.batch([
+          env.DB.prepare(`INSERT INTO import_job_chunks (job_id, chunk_index, chunk_hash, row_count, inserted_rows, skipped_rows, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+            .bind(jobId, chunkIndex, chunkHash, rows.length, result.inserted, result.skipped, resultJson, nowTs),
+          env.DB.prepare(`UPDATE import_jobs SET completed_chunks=?, inserted_rows=inserted_rows+?, skipped_rows=skipped_rows+?, invalid_fields=invalid_fields+?, header_confirmed=CASE WHEN ?=1 THEN 1 ELSE header_confirmed END, error_log=NULL, status=?, updated_at=?, finished_at=COALESCE(?,finished_at) WHERE id=? AND completed_chunks=?`)
+            .bind(newCompleted, result.inserted, result.skipped, result.invalidFields, body.confirmMatchingOnly === true ? 1 : 0, status, nowTs, finishedAt, jobId, Number(job.completed_chunks || 0))
+        ]);
+        const updatedJob = await env.DB.prepare("SELECT * FROM import_jobs WHERE id=?").bind(jobId).first();
+        return jsonRes({ ok: true, jobId, chunkIndex, completedChunks: newCompleted, insertedRows: result.inserted, skippedRows: result.skipped, invalidFields: result.invalidFields, status, job: updatedJob });
+      } catch (error) {
+        const message = String(error?.message || error).replace(/[\r\n]+/g, " ").slice(0, 1000);
+        await env.DB.prepare("UPDATE import_jobs SET error_log=?, updated_at=? WHERE id=? AND admin_user_id=?").bind(message, nowTs, jobId, sess.user_id).run().catch(() => {});
+        const duplicateAfterRace = await env.DB.prepare("SELECT result_json, chunk_hash FROM import_job_chunks WHERE job_id=? AND chunk_index=?").bind(jobId, chunkIndex).first().catch(() => null);
+        if (duplicateAfterRace?.chunk_hash === chunkHash) return jsonRes({ ok: true, ...safeJSON(duplicateAfterRace.result_json, {}), duplicate: true, chunkIndex });
+        return jsonErr(message, 500);
+      }
     }
 
     if (path === "/hf-import/status" && request.method === "GET") {
@@ -1617,21 +1779,21 @@ export async function handleAdmin(request, env, ctx) {
 
       if (!jobId && url.searchParams.get("list") === "1") {
         const { results } = await env.DB.prepare(
-          "SELECT * FROM import_jobs ORDER BY created_at DESC LIMIT 20"
-        ).all();
+          `SELECT j.*, (SELECT MAX(c.created_at) FROM import_job_chunks c WHERE c.job_id=j.id) AS last_success_at FROM import_jobs j WHERE j.admin_user_id=? ORDER BY j.created_at DESC LIMIT 20`
+        ).bind(sess.user_id).all();
 
-        return jsonRes({ ok: true, jobs: results || [] });
+        return jsonRes({ ok: true, jobs: (results || []).map(job => ({ ...job, integrityError: !Number.isSafeInteger(Number(job.source_total_chunks)) || Number(job.source_total_chunks) < 1 ? "Eski kayıt: totalChunks eksik/geçersiz; yeni job başlatın." : null })) });
       }
 
       if (!jobId) return jsonErr("id veya list=1 gerekli", 400);
 
       const job = await env.DB.prepare(
-        "SELECT * FROM import_jobs WHERE id = ?"
-      ).bind(jobId).first();
+        "SELECT j.*, (SELECT MAX(c.created_at) FROM import_job_chunks c WHERE c.job_id=j.id) AS last_success_at FROM import_jobs j WHERE j.id = ? AND j.admin_user_id=?"
+      ).bind(jobId, sess.user_id).first();
 
       if (!job) return jsonErr("Import job bulunamadı", 404);
 
-      return jsonRes({ ok: true, job });
+      return jsonRes({ ok: true, job: { ...job, integrityError: !Number.isSafeInteger(Number(job.source_total_chunks)) || Number(job.source_total_chunks) < 1 ? "Eski kayıt: totalChunks eksik/geçersiz; yeni job başlatın." : null } });
     }
 
     return jsonErr("Admin route bulunamadı", 404);
