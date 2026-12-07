@@ -117,17 +117,37 @@ test("rating strip uses direct TMDB vote_average and bullet separators, with no 
   assert.match(render, /data-field-refresh="dialogue_density_subtitle"/);
 });
 
-test("Daha fazla eksik kart detaylarını yükler; ? isteği yalnızca seçilen alanı gönderir", async () => {
+test("Daha fazla kartın eksik ek detaylarını yükler; ? yalnızca tıklanan alanı yeniler", async () => {
   const render = await read("frontend/app-render.js");
-  const details = render.slice(render.indexOf('if (btn.dataset.toggle === "details")'), render.indexOf('if (btn.dataset.imagesId)'));
+  const detailsStart = render.indexOf('if (btn.dataset.toggle === "details")');
+  const detailsEnd = render.indexOf('if (btn.dataset.imagesId)', detailsStart);
+  assert.notEqual(detailsStart, -1);
+  assert.notEqual(detailsEnd, -1);
+  const details = render.slice(detailsStart, detailsEnd);
   assert.match(details, /DETAILS_FETCHED\.set\(card, \{ status: "loading"/);
-  assert.match(details, /fetchMovieDetails\(movie, false, undefined, searchState\.aiInstruction \|\| ""\)/);
-  assert.doesNotMatch(details, /fetchMovieDetails\(movie,\s*true/);
+  assert.match(details, /Ek detaylar yükleniyor/);
+  assert.match(details, /fetchMovieDetails\(movie, false, undefined, searchState\.aiInstruction \|\| ""\)/,
+    'Daha fazla kartın eksik detaylarını forceAll=false ile getirmeli');
+  assert.doesNotMatch(details, /fetchMovieDetails\(movie,\s*true/,
+    'Daha fazla tüm kartı zorla yenilememeli');
   assert.match(details, /loadEksiReviews/);
-  assert.match(render, /fetchMovieDetails\(movie, false, undefined, searchState\.aiInstruction \|\| "", \[field\]/);
-  assert.match(render, /fieldOptions/);
-  assert.match(render, /const currentMovie = ARTICLE_MOVIE\.get\(card\) \|\| movie/);
-  assert.match(render, /const displayField = field === "dialogue_density_subtitle" \? "dialogue_density" : field/);
+
+  const fieldStart = render.indexOf('const fieldRefreshBtn = e.target.closest("[data-field-refresh]")');
+  const fieldEnd = render.indexOf('const sourceBtn = e.target.closest("[data-source-info]")', fieldStart);
+  assert.notEqual(fieldStart, -1, '? alan yenileme handler bulunmalı');
+  assert.notEqual(fieldEnd, -1);
+  const field = render.slice(fieldStart, fieldEnd);
+  assert.match(field, /const field = String\(fieldRefreshBtn\.dataset\.fieldRefresh \|\| ""\)/);
+  assert.match(field, /fetchMovieDetails\(movie, false, undefined, searchState\.aiInstruction \|\| "", \[field\], fieldOptions\)/,
+    "? isteği yalnızca [field] göndermeli");
+  assert.doesNotMatch(field, /fetchMovieDetails\(movie,\s*false,\s*undefined,\s*searchState\.aiInstruction \|\| ""\s*\)/,
+    '? handler genel kart detay isteği başlatmamalı');
+  assert.match(field, /fieldOptions/);
+  assert.match(field, /const currentMovie = ARTICLE_MOVIE\.get\(card\) \|\| movie/);
+  assert.match(field, /const displayField = field === "dialogue_density_subtitle" \? "dialogue_density" : field/);
+  assert.match(field, /const selector = `\[data-detail-field=/);
+  assert.match(field, /oldRows\.forEach/,
+    'yanıt yalnızca hedef alanın DOM satırına uygulanmalı');
 });
 
 test("Ekşi iframe and external fallback are only attached after explicit interactions", async () => {

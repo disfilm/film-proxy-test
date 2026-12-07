@@ -116,12 +116,33 @@ test('Daha fazla eksik kart detaylarını yükler; ? yalnızca seçilen alanı y
   assert.match(research, /related_films_detail: mergeRelatedFilmLists\(/);
   assert.match(render, /function relatedFilmEntries\(/);
   assert.match(render, /card\?\.querySelector\("\.film-details"\)/);
-  const detailsBlock = render.slice(render.indexOf('if (btn.dataset.toggle === "details")'), render.indexOf('if (btn.dataset.imagesId)'));
+  const detailsStart = render.indexOf('if (btn.dataset.toggle === "details")');
+  const detailsEnd = render.indexOf('if (btn.dataset.imagesId)', detailsStart);
+  assert.notEqual(detailsStart, -1, 'Daha fazla click handler bulunmalı');
+  assert.notEqual(detailsEnd, -1, 'Daha fazla handler sınırı bulunmalı');
+  const detailsBlock = render.slice(detailsStart, detailsEnd);
   assert.match(detailsBlock, /DETAILS_FETCHED\.set\(card, \{ status: "loading"/);
-  assert.match(detailsBlock, /fetchMovieDetails\(movie, false, undefined, searchState\.aiInstruction \|\| ""\)/);
-  assert.doesNotMatch(detailsBlock, /fetchMovieDetails\(movie,\s*true/);
+  assert.match(detailsBlock, /Ek detaylar yükleniyor/);
+  assert.match(detailsBlock, /fetchMovieDetails\(movie, false, undefined, searchState\.aiInstruction \|\| ""\)/,
+    'Daha fazla forceAll=false ile kartın eksik ek detaylarını yüklemeli');
+  assert.doesNotMatch(detailsBlock, /fetchMovieDetails\(movie,\s*true/,
+    'Daha fazla tam/zorunlu kart yenilemesi başlatmamalı');
   assert.match(detailsBlock, /loadEksiReviews/);
-  assert.match(render, /fetchMovieDetails\(movie, false, undefined, searchState\.aiInstruction \|\| "", \[field\]/);
+
+  const fieldStart = render.indexOf('const fieldRefreshBtn = e.target.closest("[data-field-refresh]")');
+  const fieldEnd = render.indexOf('const sourceBtn = e.target.closest("[data-source-info]")', fieldStart);
+  assert.notEqual(fieldStart, -1, 'Alan bazlı ? click handler bulunmalı');
+  assert.notEqual(fieldEnd, -1, 'Alan bazlı ? handler sınırı bulunmalı');
+  const fieldBlock = render.slice(fieldStart, fieldEnd);
+  assert.match(fieldBlock, /const field = String\(fieldRefreshBtn\.dataset\.fieldRefresh \|\| ""\)/);
+  assert.match(fieldBlock, /fetchMovieDetails\(movie, false, undefined, searchState\.aiInstruction \|\| "", \[field\], fieldOptions\)/,
+    '? isteği yalnızca tıklanan alanı onlyFields=[field] ile istemeli');
+  assert.doesNotMatch(fieldBlock, /fetchMovieDetails\(movie,\s*false,\s*undefined,\s*searchState\.aiInstruction \|\| ""\s*\)/,
+    '? handler içinde tüm kart detaylarını isteyen ikinci bir istek bulunmamalı');
+  assert.match(fieldBlock, /const displayField = field === "dialogue_density_subtitle"/);
+  assert.match(fieldBlock, /const selector = `\[data-detail-field=/);
+  assert.match(fieldBlock, /oldRows\.forEach/,
+    'alan yenileme yalnızca hedef alanın DOM satırını güncellemeli');
   assert.match(render, /data-field-refresh/);
 });
 
