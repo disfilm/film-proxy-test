@@ -109,7 +109,7 @@ test('altyazı hesaplamasına zenginleştirilmiş runtime ve IMDb kimliği aktar
   assert.match(source, /p\.staleDeterministic\.includes\("dialogue_density_subtitle"\)/);
 });
 
-test('Daha fazla yalnızca paneli açar; film genelinde otomatik zenginleştirme başlatmaz', async () => {
+test('Daha fazla eksik kart detaylarını yükler; ? yalnızca seçilen alanı yeniler', async () => {
   const research = await readFile(new URL('research.js', root), 'utf8');
   const render = await readFrontend('app-render.js');
   assert.match(research, /function mergeRelatedFilmLists\(/);
@@ -117,8 +117,11 @@ test('Daha fazla yalnızca paneli açar; film genelinde otomatik zenginleştirme
   assert.match(render, /function relatedFilmEntries\(/);
   assert.match(render, /card\?\.querySelector\("\.film-details"\)/);
   const detailsBlock = render.slice(render.indexOf('if (btn.dataset.toggle === "details")'), render.indexOf('if (btn.dataset.imagesId)'));
-  assert.doesNotMatch(detailsBlock, /fetchMovieDetails\(/);
+  assert.match(detailsBlock, /DETAILS_FETCHED\.set\(card, \{ status: "loading"/);
+  assert.match(detailsBlock, /fetchMovieDetails\(movie, false, undefined, searchState\.aiInstruction \|\| ""\)/);
+  assert.doesNotMatch(detailsBlock, /fetchMovieDetails\(movie,\s*true/);
   assert.match(detailsBlock, /loadEksiReviews/);
+  assert.match(render, /fetchMovieDetails\(movie, false, undefined, searchState\.aiInstruction \|\| "", \[field\]/);
   assert.match(render, /data-field-refresh/);
 });
 

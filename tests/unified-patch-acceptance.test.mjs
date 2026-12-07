@@ -117,10 +117,12 @@ test("rating strip uses direct TMDB vote_average and bullet separators, with no 
   assert.match(render, /data-field-refresh="dialogue_density_subtitle"/);
 });
 
-test("detail opening does not enrich all film fields; a ? request sends only the selected field", async () => {
+test("Daha fazla eksik kart detaylarını yükler; ? isteği yalnızca seçilen alanı gönderir", async () => {
   const render = await read("frontend/app-render.js");
   const details = render.slice(render.indexOf('if (btn.dataset.toggle === "details")'), render.indexOf('if (btn.dataset.imagesId)'));
-  assert.doesNotMatch(details, /fetchMovieDetails\(/);
+  assert.match(details, /DETAILS_FETCHED\.set\(card, \{ status: "loading"/);
+  assert.match(details, /fetchMovieDetails\(movie, false, undefined, searchState\.aiInstruction \|\| ""\)/);
+  assert.doesNotMatch(details, /fetchMovieDetails\(movie,\s*true/);
   assert.match(details, /loadEksiReviews/);
   assert.match(render, /fetchMovieDetails\(movie, false, undefined, searchState\.aiInstruction \|\| "", \[field\]/);
   assert.match(render, /fieldOptions/);
