@@ -109,14 +109,17 @@ test('altyazı hesaplamasına zenginleştirilmiş runtime ve IMDb kimliği aktar
   assert.match(source, /p\.staleDeterministic\.includes\("dialogue_density_subtitle"\)/);
 });
 
-test('v6 ilişkili film birleştirme ve kart içi Daha fazla yükleme düzeltmeleri korunur', async () => {
+test('Daha fazla yalnızca paneli açar; film genelinde otomatik zenginleştirme başlatmaz', async () => {
   const research = await readFile(new URL('research.js', root), 'utf8');
   const render = await readFrontend('app-render.js');
   assert.match(research, /function mergeRelatedFilmLists\(/);
   assert.match(research, /related_films_detail: mergeRelatedFilmLists\(/);
   assert.match(render, /function relatedFilmEntries\(/);
   assert.match(render, /card\?\.querySelector\("\.film-details"\)/);
-  assert.match(render, /DETAILS_FETCHED\.set\(card, \{ status: "error" \}\)/);
+  const detailsBlock = render.slice(render.indexOf('if (btn.dataset.toggle === "details")'), render.indexOf('if (btn.dataset.imagesId)'));
+  assert.doesNotMatch(detailsBlock, /fetchMovieDetails\(/);
+  assert.match(detailsBlock, /loadEksiReviews/);
+  assert.match(render, /data-field-refresh/);
 });
 
 test('altyazı kaynağı runtime alanı 0 ise runtime_minutes yedeğini kullanır ve nested IMDb kimliğini tanır', async () => {
