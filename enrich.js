@@ -8,7 +8,7 @@ import { fetchMDBListMovie } from "./mdblist.js";
 export async function enrichClassic(env, movie, staleFields, outerSignal) {
   const need = new Set(staleFields); const updates = {}; const covered = new Set();
   const errors = [];
-  const tmdbFields = new Set(["genres","genres_ids","spoken_languages","spoken_languages_ids","original_language","production_countries","production_countries_ids","runtime","adult","budget","revenue","watch_providers","production_companies","production_companies_ids","original_poster_path","poster_path","backdrop_path","overview","vote_average","vote_count","director","director_ids","writers","writers_ids","producers","cast","cast_ids","actor_count","keywords","keywords_ids","related_films","related_films_detail"]);
+  const tmdbFields = new Set(["release_date","genres","genres_ids","spoken_languages","spoken_languages_ids","original_language","production_countries","production_countries_ids","runtime","adult","budget","revenue","watch_providers","production_companies","production_companies_ids","original_poster_path","poster_path","backdrop_path","overview","vote_average","vote_count","director","director_ids","writers","writers_ids","producers","cast","cast_ids","actor_count","keywords","keywords_ids","related_films","related_films_detail"]);
   if (movie.id && [...need].some(field => tmdbFields.has(field))) {
     try {
       const uiLanguage = String(movie._uiLanguage || "tr").toLowerCase();
@@ -22,6 +22,7 @@ export async function enrichClassic(env, movie, staleFields, outerSignal) {
       if (need.has("spoken_languages_ids")) { updates.spoken_languages_ids = langs.map(l => l.iso_639_1); covered.add("spoken_languages_ids"); }
       const originalLang = detail.original_language || "";
       const countries = Array.isArray(detail.production_countries) ? detail.production_countries : [];
+      if (need.has("release_date")) { updates.release_date = detail.release_date || null; covered.add("release_date"); }
       if (need.has("overview")) {
         const overview = typeof detail.overview === "string" && detail.overview.trim() ? detail.overview.trim() : null;
         updates.overview = overview;

@@ -57,6 +57,7 @@ export const FIELD_DEFS = {
   site_rating: { source: "site", ttl: sourceDays("site", "site_rating") },
   site_rating_count: { source: "site", ttl: sourceDays("site", "site_rating_count") },
   overview:              { source: "tmdb", ttl: sourceDays("tmdb", "overview") },
+  release_date:          { source: "tmdb", ttl: sourceDays("tmdb", "release_date") },
   poster_path:           { source: "tmdb", ttl: sourceDays("tmdb", "poster_path") },
   backdrop_path:         { source: "tmdb", ttl: sourceDays("tmdb", "backdrop_path") },
   vote_average:          { source: "tmdb", ttl: sourceDays("tmdb", "vote_average") },

@@ -71,7 +71,8 @@ export function authHeaders(env, url, auth = {}, includeHfToken = false) {
   const headers = { Accept: "text/csv,application/csv,application/octet-stream,*/*", "Accept-Encoding": "identity", "User-Agent": "Disfilm-CSV-Importer/1.0" };
   const host = url.hostname.toLowerCase();
   if (host === "huggingface.co" || host.endsWith(".huggingface.co")) {
-    const token = includeHfToken ? hfToken(env) : "";
+    const suppliedToken = String(auth.hfToken || auth.token || "").trim();
+    const token = includeHfToken ? hfToken(env) : suppliedToken;
     if (token) headers.Authorization = `Bearer ${token}`;
     return headers;
   }
@@ -146,7 +147,7 @@ function fileNameFromUrl(url) {
   return name.toLowerCase().endsWith(".csv") ? name.slice(0, 255) : `${name.slice(0, 250)}.csv`;
 }
 function validateMetadata(headers, status, fallbackSize = null) {
-  if (status === 401 || status === 403) throw new Error("Uzak sunucu erişimi reddetti. Hugging Face özel deposu için Vercel HF_TOKEN secret'ını kontrol edin; diğer sunucularda kimlik doğrulamayı kontrol edin.");
+  if (status === 401 || status === 403) throw new Error("Uzak sunucu erişimi reddetti. Hugging Face için girdiğiniz token veya Vercel HF_TOKEN secret'ını; diğer sunucularda kimlik doğrulamayı kontrol edin.");
   if (status < 200 || status >= 300) throw new Error(`Uzak CSV sunucusu HTTP ${status} yanıtı verdi.`);
   const size = Number(fallbackSize ?? headerValue(headers, "content-length"));
   const maxSize = Number(SETTINGS.csvImport?.remote?.maxFileBytes || 2147483648);
@@ -162,6 +163,7 @@ async function requestRemote(env, url, method, auth = {}, rangeHeader = null, ex
   const isHF = url.hostname.toLowerCase() === "huggingface.co" || url.hostname.toLowerCase().endsWith(".huggingface.co");
   let result = await requestFollowingRedirects(url, method, authHeaders(env, url, auth, false), rangeHeader, extraHeaders);
   if (isHF && [401, 403, 404].includes(result.status) && hfToken(env)) {
+    // Kullanıcı token'ı başarısızsa yalnızca sunucu tarafındaki HF_TOKEN ile bir kez daha dene.
     result = await requestFollowingRedirects(url, method, authHeaders(env, url, auth, true), rangeHeader, extraHeaders);
   }
   return result;
@@ -176,7 +178,10 @@ export async function inspectRemoteCsv(env, body) {
   const auth = body?.auth || {};
   let result = await requestRemote(env, url, "HEAD", auth);
   if (result.status === 401 || result.status === 403) validateMetadata({}, result.status);
-  if (result.status === 404 && (url.hostname.toLowerCase() === "huggingface.co" || url.hostname.toLowerCase().endsWith(".huggingface.co"))) throw new Error(hfToken(env) ? "Hugging Face HTTP 404: depo/dosya yolunu veya Vercel HF_TOKEN secret'ının erişim yetkisini kontrol edin." : `Hugging Face HTTP 404: depo/dosya yolunu kontrol edin; depo private ise Vercel ${SETTINGS.csvImport?.remote?.huggingFaceTokenEnv || "HF_TOKEN"} secret'ı tanımlanmalıdır.`);
+  if (result.status === 404 && (url.hostname.toLowerCase() === "huggingface.co" || url.hostname.toLowerCase().endsWith(".huggingface.co"))) {
+    const hasToken = !!String(auth.hfToken || auth.token || "").trim() || !!hfToken(env);
+    throw new Error(hasToken ? "Hugging Face HTTP 404: depo/dosya yolunu veya token erişim yetkisini kontrol edin." : `Hugging Face HTTP 404: depo/dosya yolunu kontrol edin; depo private ise bu ekrandan HF token girin veya Vercel ${SETTINGS.csvImport?.remote?.huggingFaceTokenEnv || "HF_TOKEN"} secret'ı tanımlayın.`);
+  }
   let fallbackSize = null;
   if (result.status === 405 || result.status === 501 || !headerValue(result.headers, "content-length")) {
     result = await requestRemote(env, url, "GET", auth, "bytes=0-0");

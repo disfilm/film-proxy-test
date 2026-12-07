@@ -279,9 +279,9 @@ function passesLocalFilters(profile, filters) {
   }
   if (filters.runtimeMin != null && runtime != null && runtime < filters.runtimeMin) return false;
   if (filters.runtimeMax != null && runtime != null && runtime > filters.runtimeMax) return false;
-  const scoreFields = ["rotten_tomatoes_tomatometer","rotten_tomatoes_popcornmeter","metacritic_metascore","metacritic_user_score"];
+  const scoreFields = ["rotten_tomatoes_tomatometer","rotten_tomatoes_popcornmeter","metacritic_metascore","metacritic_user_score","letterboxd"];
   for (const field of scoreFields) {
-    const base = ({rotten_tomatoes_tomatometer:"tomatometer",rotten_tomatoes_popcornmeter:"popcornmeter",metacritic_metascore:"metascore",metacritic_user_score:"user_score"})[field];
+    const base = ({rotten_tomatoes_tomatometer:"tomatometer",rotten_tomatoes_popcornmeter:"popcornmeter",metacritic_metascore:"metascore",metacritic_user_score:"user_score",letterboxd:"letterboxd"})[field];
     const min = filters[base+"Min"], max = filters[base+"Max"];
     if (min != null || max != null) {
       const sources = [...new Set([toNum(profile.mdblist?.ratings?.[field]?.value), field==="rotten_tomatoes_tomatometer"?toNum(profile.omdb_ratings?.rotten_tomatoes_tomatometer):null, field==="metacritic_metascore"?toNum(profile.omdb_ratings?.metacritic_metascore):null, field==="metacritic_metascore"?toNum(profile.metascore):null].filter(v=>v!=null))];

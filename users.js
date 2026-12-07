@@ -914,7 +914,8 @@ export async function handleUser(request, env, ctx) {
     }
     return jsonRes({ user: { username: user.username, registerNumber: user.register_number, isPublic: true, ratingVisibility: user.rating_visibility }, lists });
   }
-  if (!isAuth) return jsonErr("Giriş gerekli", 401);
+  // Global CSV kataloğu herkese açık arama verisidir; kullanıcı oturumu gerektirmez.
+  if (!isAuth && !(path === "/global-search" && request.method === "POST")) return jsonErr("Giriş gerekli", 401);
 
   if (path === "/list-settings" && request.method === "GET") {
     try { const { results } = await env.DB.prepare("SELECT list_type, is_public FROM user_list_settings WHERE user_id = ?").bind(sess.user_id).all(); const settings = { watched: false, want: false, wont: false }; for (const r of results || []) settings[r.list_type] = !!r.is_public; return jsonRes({ settings }); } catch (e) { return jsonErr(e.message, 500); }
@@ -1352,15 +1353,25 @@ export async function handleUser(request, env, ctx) {
       for (const g of genreLabels.slice(0, 3)) { clauses.push("genres LIKE ?"); params.push(`%${g}%`); }
       const directorLabels = (filters.director?.include || []).map(x => x.label || x).filter(Boolean);
       for (const d of directorLabels.slice(0, 2)) { clauses.push("directors LIKE ?"); params.push(`%${d}%`); }
-      if (query) { clauses.push("(title_original LIKE ? OR title_tr LIKE ?)"); params.push(`%${query}%`, `%${query}%`); }
+      if (query) { clauses.push("(title_original LIKE ? COLLATE NOCASE OR title_tr LIKE ? COLLATE NOCASE OR imdb_id = ? OR imdb_id LIKE ?)"); params.push(`${query}%`, `${query}%`, query, `${query}%`); }
       const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-      const { results } = await env.DB.prepare(`SELECT movie_id, imdb_id, tmdb_id, title_original, title_tr, year, runtime, imdb_rating, imdb_votes, genres, directors, data_json FROM global_movies ${where} ORDER BY imdb_votes DESC, imdb_rating DESC LIMIT ?`).bind(...params, limit).all();
+      const sql = `SELECT movie_id, imdb_id, tmdb_id, title_original, title_tr, year, runtime, imdb_rating, imdb_votes, genres, directors, data_json FROM global_movies ${where} ORDER BY imdb_votes DESC, imdb_rating DESC LIMIT ?`;
+      let { results } = await env.DB.prepare(sql).bind(...params, limit).all();
+      // Başlığın ortasından arama yapılırsa prefix indeksinden sonuç çıkmayabilir;
+      // yalnızca bu durumda daha pahalı contains aramasına geri dön.
+      if (query && !(results || []).length) {
+        const containsParams = [...params];
+        containsParams.splice(-4, 4, `%${query}%`, `%${query}%`, query, `%${query}%`);
+        ({ results } = await env.DB.prepare(sql).bind(...containsParams, limit).all());
+      }
       const movies = (results || []).map(r => {
         const d = safeJSON(r.data_json, {}) || {};
         return {
           ...d,
           id: r.tmdb_id != null ? r.tmdb_id : (d.id != null ? d.id : "global:" + r.movie_id),
           global_movie_id: r.movie_id,
+          imdb_id: r.imdb_id || d.imdb_id || d.imdbID || null,
+          imdbID: r.imdb_id || d.imdbID || d.imdb_id || null,
           title_original: r.title_original || d.original_title || d.title || null,
           title: r.title_tr || d.title || r.title_original || null,
           release_date: r.year ? String(r.year) : d.release_date || null,

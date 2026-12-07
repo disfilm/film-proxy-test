@@ -44,14 +44,16 @@ const ARRAY_NORMALIZE_LLM_FIELDS = new Set([
   "subgenres", "tropes", "themes"
 ]);
 
+const RATING_SCORE_FIELDS = new Set(["rotten_tomatoes_tomatometer","rotten_tomatoes_popcornmeter","metacritic_metascore","metacritic_user_score","letterboxd","trakt","rogerebert"]);
 const NUMERIC_BOUNDS = {
-  day_ratio: [0, 100],
-  night_ratio: [0, 100],
-  indoor_ratio: [0, 100],
-  dialogue_density: [0, 100],
-  dialogue_density_subtitle: [0, 100],
-  location_count: [1, 100]
+  day_ratio: [0, 100], night_ratio: [0, 100], indoor_ratio: [0, 100],
+  dialogue_density: [0, 100], dialogue_density_subtitle: [0, 100], location_count: [1, 100],
+  rotten_tomatoes_tomatometer: [0, 100], rotten_tomatoes_popcornmeter: [0, 100],
+  metacritic_metascore: [0, 100], metascore: [0, 100], metacritic_user_score: [0, 10], letterboxd: [0, 5],
+  trakt: [0, 100], rogerebert: [0, 4], imdbRating: [0, 10], vote_average: [0, 10],
+  imdbVotes: [0, 1000000000000], vote_count: [0, 1000000000000], site_rating: [0, 10], site_rating_count: [0, 1000000000000]
 };
+const NUMERIC_DECIMAL_FIELDS = new Set(["metacritic_user_score", "letterboxd", "rogerebert", "imdbRating", "vote_average", "site_rating"]);
 
 const MAX_STAGE2_GROUPS = SETTINGS.research.stage2MaxGroups;
 
@@ -95,9 +97,19 @@ const CONFIDENCE = {
 function buildMoviePayload(m) {
   return {
     id: m.id,
+    tmdb_id: m.id,
+    imdb_id: m.imdb_id || m.imdbID || null,
+    imdbID: m.imdbID || m.imdb_id || null,
     title: m.title,
     original_title: m.original_title,
     year: yearOf(m),
+    runtime: m.runtime ?? null,
+    imdbRating: m.imdbRating ?? null,
+    imdbVotes: m.imdbVotes ?? null,
+    vote_average: m.vote_average ?? null,
+    vote_count: m.vote_count ?? null,
+    metascore: m.metascore ?? null,
+    mdblist_ratings: m.mdblist?.ratings || null,
     overview: (m.overview || "").slice(0, SETTINGS.research.payload.overviewMaxChars),
     genres: Array.isArray(m.genres) ? m.genres.slice(0, SETTINGS.research.payload.genresMaxItems) : null,
     director: Array.isArray(m.director) ? m.director.slice(0, SETTINGS.research.payload.directorMaxItems).map(d => d?.name || d).filter(Boolean) : null,
@@ -123,6 +135,16 @@ function buildStage2Rules(fields) {
     else if (f === "color_style") rules.push(`color_style: string[]`);
     else if (f === "dialogue_density_subtitle") rules.push(`dialogue_density_subtitle: 0-100 tam sayı`);
     else if (f === "location_count") rules.push(`location_count: 1-100 tam sayı`);
+    else if (f === "original_work") rules.push(`original_work: yalnızca true veya false boolean. true film daha önce yayımlanmış kitap, roman, öykü, oyun, çizgi roman, video oyunu veya başka belirlenebilir bir esere dayanıyorsa; false özgün hikâye/senaryoysa. Devam filmi, yeniden çevrim ve uyarlamayı birbirine karıştırma. Film kimliği, özgün adı, yılı, yönetmeni ve özetinden hareketle en olası doğru sınıfı seç; null veya açıklama metni döndürme.`);
+    else if (["rotten_tomatoes_tomatometer","rotten_tomatoes_popcornmeter","metacritic_metascore","trakt"].includes(f)) rules.push(`${f}: nesne döndür: {"value":0-100 arası sayısal puan, "votes": doğrulanabiliyorsa sıfır veya daha büyük tam sayı oy sayısı; bilinmiyorsa null}. Yüzde işareti ekleme, oy sayısı uydurma.`);
+    else if (f === "metascore") rules.push(`metascore: 0-100 arası sayısal puan; yüzde işareti ekleme.`);
+    else if (f === "omdb_ratings") rules.push(`omdb_ratings: nesne; rotten_tomatoes_tomatometer ve metacritic_metascore anahtarlarında 0-100 arası sayısal puan ver. Bilmediğin anahtarı null bırak; kaynak adı veya oy sayısı uydurma.`);
+    else if (["site_rating", "site_rating_count"].includes(f)) rules.push(`${f}: Disfilm kullanıcı oylarından hesaplanan özel bir veridir; film kimliğinden çıkarılamaz. Her zaman null döndür, değer veya oy sayısı uydurma.`);
+    else if (f === "metacritic_user_score") rules.push(`metacritic_user_score: nesne döndür: {"value":0-10 arası sayısal puan, "votes": doğrulanabiliyorsa tam sayı oy sayısı veya null}. 10 üzerinden.`);
+    else if (f === "letterboxd") rules.push(`letterboxd: nesne döndür: {"value":0-5 arası sayısal puan, "votes": doğrulanabiliyorsa tam sayı oy sayısı veya null}. 5 üzerinden.`);
+    else if (f === "rogerebert") rules.push(`rogerebert: nesne döndür: {"value":0-4 arası sayısal puan, "votes": doğrulanabiliyorsa tam sayı oy sayısı veya null}. 4 üzerinden.`);
+    else if (["imdbRating","vote_average","site_rating"].includes(f)) rules.push(`${f}: 0-10 arası sayısal puan.`);
+    else if (["imdbVotes","vote_count","site_rating_count"].includes(f)) rules.push(`${f}: sıfır veya daha büyük tam sayı oy sayısı.`);
     else rules.push(`${f}: uygun değer`);
   }
   return rules.join("\n");
@@ -254,7 +276,7 @@ async function fillDetailsBatch(
       {
         ...Object.fromEntries(Object.entries(context).filter(([key]) => key !== "aiInstruction")),
         aiInstructionLength: userInstruction.length,
-        method: "stage2",
+        method: context.method || "stage2",
         hasSemantic: true,
         maxAttempts: 3,
         timeoutMs: context.timeoutMs
@@ -262,6 +284,7 @@ async function fillDetailsBatch(
     );
   } catch (e) {
     console.warn("fillDetailsBatch:", String(e.message || e).slice(0, 200));
+    if (context.throwOnError === true) throw e;
     return out;
   }
 
@@ -273,6 +296,7 @@ async function fillDetailsBatch(
       return [];
     }
   })();
+  if ((!Array.isArray(arr) || !arr.length) && context.throwOnEmpty === true) throw new Error("Bağımsız AI yanıtında kullanılabilir JSON alanı bulunamadı.");
 
   for (const item of arr) {
     if (!item || item.id == null) continue;
@@ -283,7 +307,19 @@ async function fillDetailsBatch(
     for (const f of staleFields) {
       const val = item[f];
 
-      if (val === undefined || val === null) continue;
+      if (val === undefined || val === null || val === "") continue;
+
+      if (f === "original_work") {
+        let parsed = val;
+        if (typeof val === "string") {
+          const normalized = val.trim().toLowerCase();
+          if (["true", "yes", "y", "evet", "1"].includes(normalized)) parsed = true;
+          else if (["false", "no", "n", "hayır", "hayir", "0"].includes(normalized)) parsed = false;
+          else continue;
+        }
+        if (typeof parsed === "boolean") { updates[f] = parsed; confidences[f] = CONFIDENCE.LLM; }
+        continue;
+      }
 
       if (f === "character_traits") {
         const arrVal = Array.isArray(val) ? val : [val];
@@ -363,6 +399,21 @@ async function fillDetailsBatch(
         continue;
       }
 
+      if (RATING_SCORE_FIELDS.has(f) && val && typeof val === "object" && !Array.isArray(val)) {
+        const [min, max] = NUMERIC_BOUNDS[f];
+        const normalized = {};
+        if (val.value !== undefined && val.value !== null && val.value !== "") {
+          const n = Number(String(val.value).replace(/[^0-9.+-]/g, ""));
+          if (Number.isFinite(n)) normalized.value = Math.max(min, Math.min(max, Math.round(n * (NUMERIC_DECIMAL_FIELDS.has(f) ? 10 : 1)) / (NUMERIC_DECIMAL_FIELDS.has(f) ? 10 : 1)));
+        }
+        if (val.votes !== undefined && val.votes !== null && val.votes !== "") {
+          const votes = Number(String(val.votes).replace(/[^0-9.+-]/g, ""));
+          if (Number.isFinite(votes) && votes >= 0) normalized.votes = Math.min(1000000000000, Math.round(votes));
+        }
+        if (Object.keys(normalized).length) { updates[f] = normalized; confidences[f] = CONFIDENCE.LLM; }
+        continue;
+      }
+
       if (NUMERIC_BOUNDS[f]) {
         const n = Number(val);
 
@@ -372,12 +423,11 @@ async function fillDetailsBatch(
         }
 
         const [min, max] = NUMERIC_BOUNDS[f];
-        const clamped = Math.max(min, Math.min(max, Math.round(n)));
+        const precision = NUMERIC_DECIMAL_FIELDS.has(f) ? 1 : 0;
+        const rounded = precision ? Math.round(n * 10) / 10 : Math.round(n);
+        const clamped = Math.max(min, Math.min(max, rounded));
 
-        if (clamped !== Math.round(n)) {
-          console.warn(`[fillDetails] ${f}: ${n} → ${clamped}`);
-        }
-
+        if (clamped !== rounded) console.warn(`[fillDetails] ${f}: ${n} → ${clamped}`);
         updates[f] = clamped;
         confidences[f] = CONFIDENCE.LLM;
         continue;
@@ -397,6 +447,117 @@ async function fillDetailsBatch(
   }
 
   return out;
+}
+
+function independentNumericValue(value) {
+  if (value === undefined || value === null || value === "") return null;
+  const cleaned = String(value).replace(/[^0-9.+-]/g, "");
+  if (!cleaned || cleaned === "." || cleaned === "-" || cleaned === "+") return null;
+  const number = Number(cleaned);
+  return Number.isFinite(number) ? number : null;
+}
+function normalizeIndependentFieldValue(field, value) {
+  if (value === undefined || value === null || value === "") return null;
+  if (field === "original_work") {
+    if (typeof value === "boolean") return value;
+    const normalized = String(value).trim().toLowerCase();
+    if (["true", "yes", "y", "evet", "1"].includes(normalized)) return true;
+    if (["false", "no", "n", "hayır", "hayir", "0"].includes(normalized)) return false;
+    return null;
+  }
+  if (RATING_SCORE_FIELDS.has(field)) {
+    const source = value && typeof value === "object" && !Array.isArray(value) ? value : { value };
+    const [min, max] = NUMERIC_BOUNDS[field];
+    const normalized = {};
+    if (source.value !== undefined && source.value !== null && source.value !== "") {
+      const number = independentNumericValue(source.value);
+      if (number !== null) {
+        const precision = NUMERIC_DECIMAL_FIELDS.has(field) ? 1 : 0;
+        const rounded = precision ? Math.round(number * 10) / 10 : Math.round(number);
+        normalized.value = Math.max(min, Math.min(max, rounded));
+      }
+    }
+    if (source.votes !== undefined && source.votes !== null && source.votes !== "") {
+      const votes = independentNumericValue(source.votes);
+      if (votes !== null && votes >= 0) normalized.votes = Math.min(1000000000000, Math.round(votes));
+    }
+    return Object.keys(normalized).length ? normalized : null;
+  }
+  if (field === "mdblist_ratings" && value && typeof value === "object" && !Array.isArray(value)) {
+    const ratings = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (!item || typeof item !== "object") continue;
+      const [min, max] = NUMERIC_BOUNDS[key] || [0, 100];
+      const normalized = {};
+      if (item.value !== undefined && item.value !== null && item.value !== "") {
+        const number = independentNumericValue(item.value);
+        if (number !== null) normalized.value = Math.max(min, Math.min(max, Math.round(number * (NUMERIC_DECIMAL_FIELDS.has(key) ? 10 : 1)) / (NUMERIC_DECIMAL_FIELDS.has(key) ? 10 : 1)));
+      }
+      if (item.votes !== undefined && item.votes !== null && item.votes !== "") {
+        const votes = independentNumericValue(item.votes);
+        if (votes !== null && votes >= 0) normalized.votes = Math.min(1000000000000, Math.round(votes));
+      }
+      if (Object.keys(normalized).length) ratings[key] = normalized;
+    }
+    return Object.keys(ratings).length ? ratings : null;
+  }
+  if (field === "omdb_ratings" && value && typeof value === "object" && !Array.isArray(value)) {
+    const ratings = {};
+    for (const key of ["rotten_tomatoes_tomatometer", "metacritic_metascore"]) {
+      const number = independentNumericValue(value[key]);
+      if (number !== null) ratings[key] = Math.max(0, Math.min(100, Math.round(number)));
+    }
+    return Object.keys(ratings).length ? ratings : null;
+  }
+  if (NUMERIC_BOUNDS[field]) {
+    const number = independentNumericValue(value);
+    if (number === null) return null;
+    const [min, max] = NUMERIC_BOUNDS[field];
+    const precision = NUMERIC_DECIMAL_FIELDS.has(field) ? 1 : 0;
+    const rounded = precision ? Math.round(number * 10) / 10 : Math.round(number);
+    return Math.max(min, Math.min(max, rounded));
+  }
+  if (["runtime", "budget", "revenue", "actor_count"].includes(field)) {
+    const number = independentNumericValue(value);
+    return number === null ? value : Math.max(0, number);
+  }
+  if (ARRAY_NORMALIZE_LLM_FIELDS.has(field)) {
+    const values = Array.isArray(value) ? value : [value];
+    return values.map(item => String(item).trim()).filter(Boolean);
+  }
+  return value;
+}
+async function queryIndependentFieldWithAI(env, movie, field, signal, context = {}) {
+  const payload = buildMoviePayload(movie);
+  const rule = buildStage2Rules([field]);
+  const aiInstruction = typeof context.aiInstruction === "string" ? context.aiInstruction.trim().slice(0, 300) : "";
+  const prompt = [
+    "You are performing one independent film-metadata lookup, not the normal batch enrichment workflow.",
+    "Identify the exact film using both TMDB and IMDb identifiers when available. Do not infer a different film from a similar title.",
+    `Target field: ${field}`,
+    `Field rule: ${rule}`,
+    context.missingParts?.length ? `Only fill these currently missing subfields: ${context.missingParts.join(", ")}. Do not replace any already-known subfield.` : "",
+    `Film identity and available context: ${JSON.stringify([payload])}`,
+    aiInstruction ? `User instruction: ${aiInstruction}` : "",
+    `Return only a JSON array with exactly one object: {"id":${JSON.stringify(movie.id)},"${field}":<value>}. Do not return other fields or prose. If the requested value cannot be verified, return null for that field.`
+  ].filter(Boolean).join("\n\n") + outputLanguageInstruction(context.language || "tr");
+  const raw = await callLLMWithFallback(env, prompt, 1400, false, signal, {
+    movie_id: context.movie_id || String(movie.id),
+    method: "independent-field-refresh",
+    hasSemantic: true,
+    maxAttempts: 3,
+    timeoutMs: 30000
+  });
+  let rows = extractJSONArray(raw) || [];
+  if (!rows.length) {
+    try {
+      const parsed = extractJSON(raw);
+      rows = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.movies) ? parsed.movies : [parsed]);
+    } catch { rows = []; }
+  }
+  const result = rows.find(item => item && String(item.id) === String(movie.id));
+  if (!result || !Object.prototype.hasOwnProperty.call(result, field)) return null;
+  return normalizeIndependentFieldValue(field, result[field]);
 }
 
 function filmingNamesFromFilmmap(locations) {
@@ -522,6 +683,11 @@ export async function handleResearchStream(env, body, controller, signal) {
       const existing = profilesMap.get(movieId);
       const fieldRows = fieldsMap.get(movieId) || [];
       const profile = { ...(existing?.data || {}) };
+      const csvSeedFields = [];
+      for (const [field, value] of Object.entries(globalCsvProfileFields(movie))) {
+        const next = mergeCsvSeedValue(profile[field], value);
+        if (JSON.stringify(next) !== JSON.stringify(profile[field])) { profile[field] = next; csvSeedFields.push(field); }
+      }
       let adultFlagChanged = false;
 
       // TMDB adayındaki adult alanı güncel ve otoritatiftir. Eski profildeki
@@ -615,7 +781,8 @@ export async function handleResearchStream(env, body, controller, signal) {
         staleDeterministic: [],
         filmmap: null,
         metatakeLocations: null,
-        dirty: adultFlagChanged,
+        dirty: adultFlagChanged || csvSeedFields.length > 0,
+        csvSeedFields,
         sourceErrors: []
       });
     }
@@ -793,6 +960,11 @@ export async function handleResearchStream(env, body, controller, signal) {
 
     const ENRICH_CONCURRENCY = SETTINGS.research.enrichmentConcurrency;
     const allCoveredFields = [];
+    for (const p of prepared) {
+      for (const field of p.csvSeedFields || []) {
+        if (FIELD_DEFS[field]) allCoveredFields.push({ movieId: p.movieId, field, source: "csv", confidence: CONFIDENCE.STATIC });
+      }
+    }
 
     for (let i = 0; i < prepared.length; i += ENRICH_CONCURRENCY) {
       if (signal?.aborted) return;
@@ -823,7 +995,9 @@ export async function handleResearchStream(env, body, controller, signal) {
             signal
           );
 
-          Object.assign(p.profile, classic.updates);
+          for (const [field, value] of Object.entries(classic.updates || {})) {
+            if (isUsefulProfileValue(value)) p.profile[field] = mergeFreshProfileValue(p.profile[field], value);
+          }
           if (Array.isArray(filters.streamingCustom) && filters.streamingCustom.length) {
             p.profile.streaming_custom_results = await enrichCustomStreaming(
               env, p.movie, filters.streamingCustom, settings.useAI, signal
@@ -836,7 +1010,7 @@ export async function handleResearchStream(env, body, controller, signal) {
           }
 
           const covered = [...classic.covered].filter(
-            f => p.profile[f] !== undefined && p.profile[f] !== null
+            f => p.profile[f] !== undefined && p.profile[f] !== null && isUsefulProfileValue(classic.updates?.[f])
           );
 
           if (covered.length) {
@@ -1312,7 +1486,7 @@ export async function handleResearchStream(env, body, controller, signal) {
 
             if (!Object.keys(updates).length) continue;
 
-            Object.assign(p.profile, updates);
+            for (const [field, value] of Object.entries(updates)) if (isUsefulProfileValue(value)) p.profile[field] = mergeFreshProfileValue(p.profile[field], value);
 
             const confMap = llmConf.get(String(p.movie.id)) || {};
 
@@ -1643,6 +1817,68 @@ export async function handleResearchStream(env, body, controller, signal) {
   }
 }
 
+function isUsefulProfileValue(value) {
+  if (value === undefined || value === null || value === "") return false;
+  if (Array.isArray(value)) return value.length > 0;
+  if (value && typeof value === "object") return Object.values(value).some(isUsefulProfileValue);
+  return true;
+}
+function mergeProfileArrays(previous, incoming, preferIncoming) {
+  const merged = new Map();
+  const keyOf = value => value && typeof value === "object"
+    ? String(value.id ?? value.tmdb_id ?? value.imdb_id ?? value.name ?? value.title ?? JSON.stringify(value))
+    : String(value);
+  for (const value of Array.isArray(previous) ? previous : []) merged.set(keyOf(value), value);
+  for (const value of Array.isArray(incoming) ? incoming : []) {
+    if (!isUsefulProfileValue(value)) continue;
+    const key = keyOf(value);
+    merged.set(key, merged.has(key) && value && typeof value === "object" && typeof merged.get(key) === "object"
+      ? mergeFreshProfileValue(merged.get(key), value)
+      : value);
+  }
+  return [...merged.values()];
+}
+function mergeFreshProfileValue(previous, incoming) {
+  if (!isUsefulProfileValue(incoming)) return previous;
+  if (Array.isArray(incoming)) return mergeProfileArrays(previous, incoming, true);
+  if (previous && incoming && typeof previous === "object" && typeof incoming === "object" && !Array.isArray(previous) && !Array.isArray(incoming)) {
+    const merged = { ...previous };
+    for (const [key, value] of Object.entries(incoming)) if (isUsefulProfileValue(value)) merged[key] = mergeFreshProfileValue(previous[key], value);
+    return merged;
+  }
+  return incoming;
+}
+function mergeCsvSeedValue(previous, incoming) {
+  if (!isUsefulProfileValue(incoming)) return previous;
+  if (Array.isArray(incoming)) return mergeProfileArrays(previous, incoming, false);
+  if (previous && incoming && typeof previous === "object" && typeof incoming === "object" && !Array.isArray(previous) && !Array.isArray(incoming)) {
+    const merged = { ...previous };
+    for (const [key, value] of Object.entries(incoming)) if (isUsefulProfileValue(value)) merged[key] = mergeCsvSeedValue(previous[key], value);
+    return merged;
+  }
+  return isUsefulProfileValue(previous) ? previous : incoming;
+}
+function globalCsvProfileFields(movie) {
+  if (movie?._global_movie !== true) return {};
+  const out = {};
+  for (const field of ["original_language", "spoken_languages", "overview", "keywords", "production_companies", "budget", "revenue", "adult", "poster_path", "backdrop_path"]) {
+    if (isUsefulProfileValue(movie[field])) out[field] = movie[field];
+  }
+  if (Array.isArray(movie.writers) && movie.writers.length) out.writers = movie.writers.map(value => typeof value === "object" ? value : ({ name: String(value).trim(), profile_path: null })).filter(value => value.name || value.original_name);
+  if (Array.isArray(movie.cast_names) && movie.cast_names.length) out.cast = movie.cast_names.map(value => typeof value === "object" ? value : ({ name: String(value).trim(), profile_path: null })).filter(value => value.name || value.original_name);
+  if (Array.isArray(movie.genres) && movie.genres.length) out.genres = movie.genres;
+  if (Array.isArray(movie.director) && movie.director.length) out.director = movie.director;
+  if (isUsefulProfileValue(movie.imdbRating)) out.imdbRating = movie.imdbRating;
+  if (isUsefulProfileValue(movie.imdbVotes)) out.imdbVotes = String(movie.imdbVotes);
+  if (isUsefulProfileValue(movie.vote_average)) out.vote_average = movie.vote_average;
+  if (isUsefulProfileValue(movie.vote_count)) out.vote_count = movie.vote_count;
+  if (isUsefulProfileValue(movie.runtime)) out.runtime = movie.runtime;
+  if (isUsefulProfileValue(movie.release_date)) out.release_date = movie.release_date;
+  if (isUsefulProfileValue(movie.original_title || movie.title_original)) out.original_title = movie.original_title || movie.title_original;
+  if (isUsefulProfileValue(movie.title)) out.title = movie.title;
+  return out;
+}
+
 export async function handleMovieDetails(env, body, signal) {
   const movie = body?.movie && typeof body.movie === "object" ? { ...body.movie } : null;
 
@@ -1659,7 +1895,13 @@ export async function handleMovieDetails(env, body, signal) {
 
   const existing = await getProfileRow(env, movieId);
   const fieldRows = await getFieldRows(env, movieId);
-  const profile = existing?.data || {};
+  const profile = { ...(existing?.data || {}) };
+  const importedFields = globalCsvProfileFields(movie);
+  const importedApplied = [];
+  for (const [field, value] of Object.entries(importedFields)) {
+    const next = mergeCsvSeedValue(profile[field], value);
+    if (JSON.stringify(next) !== JSON.stringify(profile[field])) { profile[field] = next; importedApplied.push(field); }
+  }
   const requestedOnlyFields = Array.isArray(body.onlyFields)
     ? [...new Set(body.onlyFields.map(value => String(value || "").trim()).filter(value => FIELD_DEFS[value]))]
     : null;
@@ -1740,11 +1982,31 @@ export async function handleMovieDetails(env, body, signal) {
     mt = mtRes || mt;
   }
 
-  let dirty = adultFlagChanged;
+  let dirty = adultFlagChanged || importedApplied.length > 0;
   const sourceErrors = [];
   const targetedSourceCovered = new Set();
-  if (targetedRefresh && requestedOnlyFields.includes("site_rating")) targetedSourceCovered.add("site_rating");
-  if (targetedRefresh && requestedOnlyFields.includes("site_rating_count")) targetedSourceCovered.add("site_rating_count");
+  const sourceHasFreshValue = new Set();
+  if (importedApplied.length) {
+    await putFieldRows(env, movieId, importedApplied, Object.fromEntries(importedApplied.map(field => [field, "csv"])), Object.fromEntries(importedApplied.map(field => [field, CONFIDENCE.STATIC])));
+  }
+  if (targetedRefresh && (requestedOnlyFields.includes("site_rating") || requestedOnlyFields.includes("site_rating_count"))) {
+    targetedSourceCovered.add("site_rating");
+    targetedSourceCovered.add("site_rating_count");
+    // Disfilm kullanıcı puanları yapay zekâ tarafından tahmin edilmez; gerçek oy tablosu tek kaynaktır.
+    try {
+      const siteRating = await getSiteRatingForMovie(env, {
+        movieId, tmdbId: movie.id,
+        imdbId: profile.imdbID || profile.imdb_id || movie.imdb_id || movie.imdbID
+      });
+      const siteFields = [];
+      if (siteRating?.avg != null) { profile.site_rating = siteRating.avg; siteFields.push("site_rating"); sourceHasFreshValue.add("site_rating"); }
+      if (siteRating?.count != null) { profile.site_rating_count = siteRating.count; siteFields.push("site_rating_count"); sourceHasFreshValue.add("site_rating_count"); }
+      if (siteFields.length) {
+        dirty = true;
+        await putFieldRows(env, movieId, siteFields, Object.fromEntries(siteFields.map(field => [field, "site"])), Object.fromEntries(siteFields.map(field => [field, CONFIDENCE.STATIC])));
+      }
+    } catch (error) { sourceErrors.push({ source: "site", error: String(error?.message || error).slice(0, 240) }); }
+  }
 
   if (targetedRefresh) {
     const wikidataFields = ["original_work", "filming_locations", "filming_countries", "awards_ids", "nominated_ids"];
@@ -1756,7 +2018,7 @@ export async function handleMovieDetails(env, body, signal) {
       const fields = [];
       for (const field of requestedWiki) {
         const value = map[field];
-        if (value != null && value !== "" && (!Array.isArray(value) || value.length)) { profile[field] = value; fields.push(field); targetedSourceCovered.add(field); }
+        if (value != null && value !== "" && (!Array.isArray(value) || value.length)) { profile[field] = value; fields.push(field); targetedSourceCovered.add(field); sourceHasFreshValue.add(field); }
       }
       if (fields.length) {
         dirty = true;
@@ -1791,7 +2053,7 @@ export async function handleMovieDetails(env, body, signal) {
           const fields = [];
           for (const field of requestedMeta) {
             const value = map[field];
-            if (value != null && value !== "" && (!Array.isArray(value) || value.length)) { profile[field] = value; fields.push(field); targetedSourceCovered.add(field); }
+            if (value != null && value !== "" && (!Array.isArray(value) || value.length)) { profile[field] = value; fields.push(field); targetedSourceCovered.add(field); sourceHasFreshValue.add(field); }
           }
           if (fields.length) {
             dirty = true;
@@ -1807,7 +2069,7 @@ export async function handleMovieDetails(env, body, signal) {
       if (!platforms.length) throw Object.assign(new Error("Özel platform alanını yenilemek için arama filtresinde en az bir özel platform seçin."), { status: 400 });
       const result = await enrichCustomStreaming(env, movie, platforms, fieldOptions.useAI !== false, signal);
       if (Array.isArray(result) && result.length) {
-        profile.streaming_custom_results = result; dirty = true; targetedSourceCovered.add("streaming_custom_results");
+        profile.streaming_custom_results = result; dirty = true; targetedSourceCovered.add("streaming_custom_results"); sourceHasFreshValue.add("streaming_custom_results");
         await putFieldRows(env, movieId, ["streaming_custom_results"], { streaming_custom_results: "tavily" }, { streaming_custom_results: CONFIDENCE.STATIC });
       }
     }
@@ -1901,27 +2163,61 @@ export async function handleMovieDetails(env, body, signal) {
     if (requestedMDBFields.length && classic.updates?.mdblist) {
       const fresh = classic.updates.mdblist;
       const current = profile.mdblist || {};
-      const next = { ...current };
+      let next = { ...current };
+      const staticMDBFields = [];
       for (const field of requestedMDBFields) {
-        if (mdblistRatingFields.includes(field) || field === "mdblist_ratings") {
-          next.ratings = { ...(current.ratings || {}), ...(field === "mdblist_ratings" ? { ...(fresh.ratings || {}) } : { [field]: Object.prototype.hasOwnProperty.call(fresh.ratings || {}, field) ? fresh.ratings[field] : null }) };
+        targetedSourceCovered.add(field);
+        if (mdblistRatingFields.includes(field)) {
+          const incoming = fresh.ratings?.[field];
+          if (isUsefulProfileValue(incoming?.value) || isUsefulProfileValue(incoming?.votes)) {
+            next.ratings = { ...(next.ratings || {}), [field]: mergeFreshProfileValue(current.ratings?.[field], incoming) };
+            staticMDBFields.push(field);
+            if (isUsefulProfileValue(incoming?.value) && isUsefulProfileValue(incoming?.votes)) sourceHasFreshValue.add(field);
+          }
+        } else if (field === "mdblist_ratings") {
+          const incomingRatings = fresh.ratings || {};
+          const ratings = { ...(next.ratings || {}) };
+          for (const [key, incoming] of Object.entries(incomingRatings)) {
+            if (isUsefulProfileValue(incoming?.value) || isUsefulProfileValue(incoming?.votes)) { ratings[key] = mergeFreshProfileValue(ratings[key], incoming); staticMDBFields.push(field); }
+          }
+          if (Object.keys(ratings).length) next.ratings = ratings;
+          if (Object.values(incomingRatings).some(item => isUsefulProfileValue(item?.value))) sourceHasFreshValue.add(field);
         } else if (field === "release_dates_digital" || field === "release_dates_physical") {
           const key = field.endsWith("digital") ? "digital" : "physical";
-          next.release_dates = { ...(current.release_dates || {}), [key]: fresh.release_dates?.[key] ?? null };
+          const incoming = fresh.release_dates?.[key];
+          if (isUsefulProfileValue(incoming)) { next.release_dates = { ...(next.release_dates || {}), [key]: incoming }; staticMDBFields.push(field); sourceHasFreshValue.add(field); }
         } else {
-          next[field] = Object.prototype.hasOwnProperty.call(fresh, field) ? fresh[field] : null;
+          const incoming = fresh[field];
+          if (isUsefulProfileValue(incoming)) { next[field] = mergeFreshProfileValue(next[field], incoming); staticMDBFields.push(field); sourceHasFreshValue.add(field); }
         }
-        targetedSourceCovered.add(field);
       }
-      profile.mdblist = next;
-      dirty = true;
-      await putFieldRows(env, movieId, requestedMDBFields, Object.fromEntries(requestedMDBFields.map(field => [field, "mdblist"])), Object.fromEntries(requestedMDBFields.map(field => [field, CONFIDENCE.STATIC])));
+      if (staticMDBFields.length) {
+        profile.mdblist = next; dirty = true;
+        await putFieldRows(env, movieId, [...new Set(staticMDBFields)], Object.fromEntries([...new Set(staticMDBFields)].map(field => [field, "mdblist"])), Object.fromEntries([...new Set(staticMDBFields)].map(field => [field, CONFIDENCE.STATIC])));
+      }
     }
 
     const classicUpdates = targetedRefresh
-      ? Object.fromEntries(Object.entries(classic.updates || {}).filter(([field]) => requestedOnlyFields.includes(field) || (field.startsWith("overview_") && requestedOnlyFields.includes("overview")) || (field === "omdb_ratings" && requestedOnlyFields.some(target => target === "imdbRating" || target === "imdbVotes"))))
+      ? Object.fromEntries(Object.entries(classic.updates || {}).filter(([field]) => requestedOnlyFields.includes(field) || (field.startsWith("overview_") && requestedOnlyFields.includes("overview")) || (field === "omdb_ratings" && (requestedOnlyFields.includes("omdb_ratings") || requestedOnlyFields.some(target => target === "imdbRating" || target === "imdbVotes")))))
       : (classic.updates || {});
-    Object.assign(profile, classicUpdates);
+    for (const field of requestedOnlyFields || []) {
+      if (field === "omdb_ratings") {
+        const omdbValue = classic.updates?.omdb_ratings;
+        if (isUsefulProfileValue(omdbValue?.rotten_tomatoes_tomatometer)) sourceHasFreshValue.add(field);
+      } else if (isUsefulProfileValue(classicUpdates[field])) sourceHasFreshValue.add(field);
+      if (field === "overview" && isUsefulProfileValue(classicUpdates.overview)) sourceHasFreshValue.add(field);
+      if (field === "imdbRating" && isUsefulProfileValue(classicUpdates.imdbRating)) sourceHasFreshValue.add(field);
+      if (field === "imdbVotes" && isUsefulProfileValue(classicUpdates.imdbVotes)) sourceHasFreshValue.add(field);
+      if (["rotten_tomatoes_tomatometer","rotten_tomatoes_popcornmeter","metacritic_metascore","metacritic_user_score","letterboxd","trakt","rogerebert"].includes(field) && isUsefulProfileValue(classic.updates?.mdblist?.ratings?.[field]?.value) && isUsefulProfileValue(classic.updates?.mdblist?.ratings?.[field]?.votes)) sourceHasFreshValue.add(field);
+      if (field === "mdblist_ratings" && Object.values(classic.updates?.mdblist?.ratings || {}).some(item => isUsefulProfileValue(item?.value))) sourceHasFreshValue.add(field);
+      if (["parents_guide","awards_won","awards_nominated","reviews","formats","justwatch"].includes(field) && isUsefulProfileValue(classic.updates?.mdblist?.[field])) sourceHasFreshValue.add(field);
+      if (field === "release_dates_digital" && isUsefulProfileValue(classic.updates?.mdblist?.release_dates?.digital)) sourceHasFreshValue.add(field);
+      if (field === "release_dates_physical" && isUsefulProfileValue(classic.updates?.mdblist?.release_dates?.physical)) sourceHasFreshValue.add(field);
+    }
+    for (const [field, value] of Object.entries(classicUpdates)) {
+      if (field === "omdb_ratings" && isUsefulProfileValue(value)) profile[field] = mergeFreshProfileValue(profile[field], value);
+      else if (isUsefulProfileValue(value)) profile[field] = mergeFreshProfileValue(profile[field], value);
+    }
     if (targetedRefresh && classic.updates?.omdb_ratings) {
       const checkedOMDbFields = requestedOnlyFields.filter(field => (field === "imdbRating" || field === "imdbVotes") && profile[field] == null);
       if (checkedOMDbFields.length) await putFieldRows(env, movieId, checkedOMDbFields, Object.fromEntries(checkedOMDbFields.map(field => [field, "omdb"])), Object.fromEntries(checkedOMDbFields.map(field => [field, CONFIDENCE.STATIC])));
@@ -1932,7 +2228,7 @@ export async function handleMovieDetails(env, body, signal) {
     }
 
     const covered = [...classic.covered].filter(
-      f => (!targetedRefresh || requestedOnlyFields.includes(f)) && profile[f] !== undefined && profile[f] !== null
+      f => (!targetedRefresh || requestedOnlyFields.includes(f)) && profile[f] !== undefined && profile[f] !== null && isUsefulProfileValue(classic.updates?.[f])
     );
 
     if (covered.length) dirty = true;
@@ -2020,7 +2316,8 @@ export async function handleMovieDetails(env, body, signal) {
         }
       }
 
-      Object.assign(profile, u);
+      for (const [field, value] of Object.entries(u)) if (isUsefulProfileValue(value)) profile[field] = mergeFreshProfileValue(profile[field], value);
+      for (const field of Object.keys(u)) sourceHasFreshValue.add(field);
 
       const confMap = llmConf.get(String(movie.id)) || {};
       const covered = Object.keys(u).filter(
@@ -2096,7 +2393,7 @@ export async function handleMovieDetails(env, body, signal) {
       }
     }
 
-    Object.assign(profile, u);
+    for (const [field, value] of Object.entries(u)) if (isUsefulProfileValue(value)) profile[field] = mergeFreshProfileValue(profile[field], value);
 
     const confMap = llmConf.get(String(movie.id)) || {};
     const covered = Object.keys(u).filter(
@@ -2120,6 +2417,67 @@ export async function handleMovieDetails(env, body, signal) {
         Object.fromEntries(covered.map(f => [f, "llm"])),
         confLookup
       );
+    }
+  }
+
+  // Tek alan yenilemesinde önce statik kaynaklar tamamlanır. Sonuç üretmeyen her alan
+  // için Stage-2 toplu doldurma yolundan bağımsız, yalnızca o alanı isteyen bir AI çağrısı yapılır.
+  if (targetedRefresh) {
+    const identityFields = new Set(["id", "tmdb_id", "imdb_id", "imdbID"]);
+    const fallbackFields = requestedOnlyFields.filter(field => !identityFields.has(field) && !sourceHasFreshValue.has(field));
+    const payloadFieldMap = { genres: "genres", director: "director", cast: "cast", production_countries: "production_countries", original_language: "original_language", keywords: "keywords", overview: "overview", imdbRating: "imdbRating", imdbVotes: "imdbVotes", vote_average: "vote_average", vote_count: "vote_count", metascore: "metascore", metacritic_metascore: "metascore", omdb_ratings: "omdb_ratings", release_date: "release_date", runtime: "runtime", site_rating: "site_rating" };
+    for (const field of fallbackFields) {
+      try {
+        let missingParts = null;
+        if (RATING_SCORE_FIELDS.has(field)) {
+          const existingRating = profile.mdblist?.ratings?.[field] || {};
+          missingParts = ["value", "votes"].filter(part => !isUsefulProfileValue(existingRating[part]));
+          if (!missingParts.length) continue;
+        } else if (field === "omdb_ratings") {
+          const existingRatings = profile.omdb_ratings || {};
+          missingParts = ["rotten_tomatoes_tomatometer"].filter(part => !isUsefulProfileValue(existingRatings[part]));
+          if (!missingParts.length) continue;
+        }
+        const movieForAI = { ...movie, ...profile, imdb_id: profile.imdb_id || profile.imdbID || movie.imdb_id || movie.imdbID };
+        const payloadField = payloadFieldMap[field] || field;
+        if (payloadField === "mdblist_ratings") movieForAI.mdblist = { ...(movieForAI.mdblist || {}), ratings: {} };
+        else if (RATING_SCORE_FIELDS.has(field)) {
+          const ratings = { ...(movieForAI.mdblist?.ratings || {}) }; delete ratings[field];
+          movieForAI.mdblist = { ...(movieForAI.mdblist || {}), ratings };
+        } else delete movieForAI[payloadField];
+        if (field === "release_date") movieForAI.year = null;
+        const value = await queryIndependentFieldWithAI(env, movieForAI, field, signal, {
+          movie_id: movieId, aiInstruction, language: outputLanguage, missingParts
+        });
+        if (!isUsefulProfileValue(value)) {
+          sourceErrors.push({ source: "llm-field-fallback", field, error: "Bağımsız AI hedef alan için doğrulanabilir yeni bir değer üretmedi." });
+          continue;
+        }
+        if (field === "site_rating" || field === "site_rating_count") continue; // Disfilm kullanıcı verisi AI tarafından uydurulamaz.
+        if (RATING_SCORE_FIELDS.has(field)) {
+          const ratings = { ...(profile.mdblist?.ratings || {}) };
+          const previous = ratings[field] || {};
+          const newParts = Object.fromEntries((missingParts || ["value", "votes"]).filter(part => isUsefulProfileValue(value[part])).map(part => [part, value[part]]));
+          if (!Object.keys(newParts).length) { sourceErrors.push({ source: "llm-field-fallback", field, error: "AI mevcut puan/oy bilgisi dışındaki eksik alt alanı doğrulayamadı." }); continue; }
+          ratings[field] = mergeFreshProfileValue(previous, { ...newParts, source: "ai", updated_at: Math.floor(Date.now() / 1000) });
+          profile.mdblist = { ...(profile.mdblist || {}), ratings };
+        } else if (field === "mdblist_ratings") {
+          const ratings = { ...(profile.mdblist?.ratings || {}) };
+          for (const [key, item] of Object.entries(value || {})) ratings[key] = mergeFreshProfileValue(ratings[key], { ...item, source: "ai" });
+          profile.mdblist = { ...(profile.mdblist || {}), ratings };
+        } else if (field === "omdb_ratings") {
+          const newParts = Object.fromEntries((missingParts || Object.keys(value || {})).filter(part => isUsefulProfileValue(value[part])).map(part => [part, value[part]]));
+          if (!Object.keys(newParts).length) { sourceErrors.push({ source: "llm-field-fallback", field, error: "AI eksik Rotten Tomatoes puanını doğrulayamadı." }); continue; }
+          profile[field] = mergeFreshProfileValue(profile[field], newParts);
+        } else {
+          profile[field] = mergeFreshProfileValue(profile[field], value);
+          if (field === "imdbVotes") profile[field] = String(profile[field]);
+        }
+        dirty = true;
+        await putFieldRows(env, movieId, [field], { [field]: "llm" }, { [field]: CONFIDENCE.LLM });
+      } catch (error) {
+        sourceErrors.push({ source: "llm-field-fallback", field, error: String(error?.message || error).slice(0, 240) });
+      }
     }
   }
 
