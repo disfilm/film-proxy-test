@@ -521,6 +521,10 @@ function normalizeIndependentFieldValue(field, value) {
     const number = independentNumericValue(value);
     return number === null ? value : Math.max(0, number);
   }
+  if (field === "overview") {
+    const synopsis = String(value ?? "").replace(/\s+/g, " ").trim();
+    return synopsis ? synopsis.slice(0, 360) : null;
+  }
   if (ARRAY_NORMALIZE_LLM_FIELDS.has(field)) {
     const values = Array.isArray(value) ? value : [value];
     return values.map(item => String(item).trim()).filter(Boolean);
@@ -533,9 +537,9 @@ async function queryIndependentFieldWithAI(env, movie, field, signal, context = 
   const aiInstruction = typeof context.aiInstruction === "string" ? context.aiInstruction.trim().slice(0, 300) : "";
   const prompt = [
     "You are performing one independent film-metadata lookup, not the normal batch enrichment workflow.",
-    "Identify the exact film using both TMDB and IMDb identifiers when available. Do not infer a different film from a similar title.",
+    "Identify the exact film using TMDB and IMDb identifiers when available. If either rating ID is missing, identify the film using its original title, production year, and director name from the supplied context; do not stop merely because an external ID is absent. Do not infer a different film from a similar title.",
     `Target field: ${field}`,
-    `Field rule: ${rule}`,
+    `Field rule: ${field === "overview" ? "Write a concise, factual, spoiler-free plot synopsis in the requested output language. Maximum 360 characters. Do not reveal twists, endings, deaths, hidden identities, or late-film revelations." : rule}`,
     context.missingParts?.length ? `Only fill these currently missing subfields: ${context.missingParts.join(", ")}. Do not replace any already-known subfield.` : "",
     `Film identity and available context: ${JSON.stringify([payload])}`,
     aiInstruction ? `User instruction: ${aiInstruction}` : "",

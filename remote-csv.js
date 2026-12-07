@@ -55,7 +55,11 @@ async function resolvePublicHost(hostname) {
 }
 export function normalizeRemoteUrl(input) {
   let url;
-  try { url = new URL(String(input || "")); } catch { throw new Error("Geçerli bir CSV URL adresi girin."); }
+  const raw = typeof input === "string" ? input.trim() : "";
+  try {
+    if (!raw) throw new Error("empty");
+    url = new URL(raw);
+  } catch { throw new Error("Geçerli bir CSV URL adresi girin. HTTPS ile başlayan tam CSV bağlantısını kontrol edin."); }
   if (url.protocol !== String(SETTINGS.csvImport?.remote?.allowedProtocol || "https:")) throw new Error("Uzak CSV aktarımında yalnızca HTTPS adresleri kabul edilir.");
   if (url.username || url.password) throw new Error("URL içine kullanıcı adı veya parola yazmayın; kimlik doğrulamayı ayrı alana girin.");
   if (url.hash) url.hash = "";
@@ -101,7 +105,12 @@ async function pinnedRequest(url, method, headers, rangeHeader = null, extraHead
       method,
       headers: requestHeaders,
       servername: isIP(url.hostname.replace(/^\[|\]$/g, "")) ? undefined : url.hostname,
-      lookup: (_hostname, _options, callback) => callback(null, selected.address, selected.family),
+      lookup: (_hostname, options, callback) => {
+        // Node's dns.lookup callback shape changes when all:true is requested.
+        // Return the complete pinned public-address record in that mode.
+        if (options?.all) callback(null, [{ address: selected.address, family: selected.family }]);
+        else callback(null, selected.address, selected.family);
+      },
       timeout: Number(SETTINGS.csvImport?.remote?.requestTimeoutMs || 20000)
     }, response => {
       const chunks = [];
@@ -173,8 +182,13 @@ function rangeTotal(headers) {
   const match = value.match(/^bytes\s+\d+-\d+\/(\d+)$/i);
   return match ? Number(match[1]) : null;
 }
+function remoteUrlFromBody(body) {
+  const value = body?.url ?? body?.remoteUrl ?? body?.remote_url ?? body?.csvUrl ?? body?.csv_url;
+  if (typeof value !== "string" || !value.trim()) throw new Error("Geçerli bir CSV URL adresi girin. URL alanı sunucuya ulaşmadı veya boş.");
+  return value.trim();
+}
 export async function inspectRemoteCsv(env, body) {
-  const url = normalizeRemoteUrl(body?.url);
+  const url = normalizeRemoteUrl(remoteUrlFromBody(body));
   const auth = body?.auth || {};
   let result = await requestRemote(env, url, "HEAD", auth);
   if (result.status === 401 || result.status === 403) validateMetadata({}, result.status);
@@ -196,7 +210,7 @@ export async function inspectRemoteCsv(env, body) {
   return { ok: true, identity: remoteIdentity(url), fileName: fileNameFromUrl(url), ...metadata, rangeSupported: true, maxRangeBytes: Number(SETTINGS.csvImport?.remote?.maxRangeBytes || 1048576) };
 }
 export async function fetchRemoteCsvRange(env, body) {
-  const url = normalizeRemoteUrl(body?.url);
+  const url = normalizeRemoteUrl(remoteUrlFromBody(body));
   const identity = remoteIdentity(url);
   if (String(body?.identity || "") !== identity) throw new Error("Uzak CSV URL kimliği değişti; aktarımı yeniden inceleyin.");
   const start = Number(body?.start), end = Number(body?.end), size = Number(body?.size);
