@@ -54,12 +54,9 @@ async function resolvePublicHost(hostname) {
   return records;
 }
 export function normalizeRemoteUrl(input) {
-  let url;
   const raw = typeof input === "string" ? input.trim() : "";
-  try {
-    if (!raw) throw new Error("empty");
-    url = new URL(raw);
-  } catch { throw new Error("Geçerli bir CSV URL adresi girin. HTTPS ile başlayan tam CSV bağlantısını kontrol edin."); }
+  let url;
+  try { if (!raw) throw new Error("empty"); url = new URL(raw); } catch { throw new Error("Geçerli bir CSV URL adresi girin. HTTPS ile başlayan tam CSV bağlantısını kontrol edin."); }
   if (url.protocol !== String(SETTINGS.csvImport?.remote?.allowedProtocol || "https:")) throw new Error("Uzak CSV aktarımında yalnızca HTTPS adresleri kabul edilir.");
   if (url.username || url.password) throw new Error("URL içine kullanıcı adı veya parola yazmayın; kimlik doğrulamayı ayrı alana girin.");
   if (url.hash) url.hash = "";
@@ -106,8 +103,6 @@ async function pinnedRequest(url, method, headers, rangeHeader = null, extraHead
       headers: requestHeaders,
       servername: isIP(url.hostname.replace(/^\[|\]$/g, "")) ? undefined : url.hostname,
       lookup: (_hostname, options, callback) => {
-        // Node's dns.lookup callback shape changes when all:true is requested.
-        // Return the complete pinned public-address record in that mode.
         if (options?.all) callback(null, [{ address: selected.address, family: selected.family }]);
         else callback(null, selected.address, selected.family);
       },
@@ -172,7 +167,6 @@ async function requestRemote(env, url, method, auth = {}, rangeHeader = null, ex
   const isHF = url.hostname.toLowerCase() === "huggingface.co" || url.hostname.toLowerCase().endsWith(".huggingface.co");
   let result = await requestFollowingRedirects(url, method, authHeaders(env, url, auth, false), rangeHeader, extraHeaders);
   if (isHF && [401, 403, 404].includes(result.status) && hfToken(env)) {
-    // Kullanıcı token'ı başarısızsa yalnızca sunucu tarafındaki HF_TOKEN ile bir kez daha dene.
     result = await requestFollowingRedirects(url, method, authHeaders(env, url, auth, true), rangeHeader, extraHeaders);
   }
   return result;
@@ -209,7 +203,7 @@ export async function inspectRemoteCsv(env, body) {
   if (!rangeSupported) throw new Error("Uzak sunucu HTTP Range desteği vermiyor; kaldığı yerden güvenli aktarım yapılamaz.");
   return { ok: true, identity: remoteIdentity(url), fileName: fileNameFromUrl(url), ...metadata, rangeSupported: true, maxRangeBytes: Number(SETTINGS.csvImport?.remote?.maxRangeBytes || 1048576) };
 }
-export async function fetchRemoteCsvRange(env, body) {
+export async function fetchRemoteCsvRangeBytes(env, body) {
   const url = normalizeRemoteUrl(remoteUrlFromBody(body));
   const identity = remoteIdentity(url);
   if (String(body?.identity || "") !== identity) throw new Error("Uzak CSV URL kimliği değişti; aktarımı yeniden inceleyin.");
@@ -233,5 +227,73 @@ export async function fetchRemoteCsvRange(env, body) {
   } else if (responseModified && responseModified !== ifRange) {
     throw new Error("Uzak CSV Last-Modified bilgisi değişti; eski aktarım imleci geçersiz.");
   }
-  return { ok: true, start, end: start + result.body.length - 1, size, dataBase64: result.body.toString("base64"), etag: responseEtag || null, lastModified: responseModified || null, version: ifRange };
+  return { ok: true, start, end: start + result.body.length - 1, size, bytes: result.body, etag: responseEtag || null, lastModified: responseModified || null, version: ifRange };
+}
+
+
+export async function fetchRemoteCsvRange(env, body) {
+  const result = await fetchRemoteCsvRangeBytes(env, body);
+  return { ...result, bytes: undefined, dataBase64: result.bytes.toString("base64") };
+}
+
+function parseCsvRecord(record) {
+  const cells = []; let field = "", quoted = false;
+  for (let i = 0; i < record.length; i++) {
+    const c = record[i];
+    if (quoted) {
+      if (c === '"' && record[i + 1] === '"') { field += '"'; i++; }
+      else if (c === '"') quoted = false;
+      else field += c;
+    } else if (c === '"' && field === "") quoted = true;
+    else if (c === ",") { cells.push(field); field = ""; }
+    else field += c;
+  }
+  if (quoted) throw new Error("CSV içinde kapanmamış çift tırnak var.");
+  cells.push(field);
+  return cells;
+}
+
+export function splitRemoteCsvRecords(input, eof = false) {
+  const text = String(input || "");
+  const records = []; let quoted = false, fieldStart = true, start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c === '"' && text[i + 1] === '"') { i++; continue; }
+      if (c === '"') {
+        if (i === text.length - 1 && !eof) break;
+        quoted = false; fieldStart = false;
+      }
+    } else if (c === '"' && fieldStart) {
+      if (i === text.length - 1 && !eof) break;
+      quoted = true; fieldStart = false;
+    } else if (c === ",") {
+      fieldStart = true;
+    } else if ((c === "\n" || c === "\r") && !quoted) {
+      records.push(text.slice(start, i));
+      if (c === "\r" && text[i + 1] === "\n") i++;
+      start = i + 1; fieldStart = true;
+    } else {
+      fieldStart = false;
+    }
+  }
+  let remainder = text.slice(start);
+  if (eof) {
+    if (quoted) throw new Error("CSV içinde kapanmamış çift tırnak var.");
+    if (remainder.trim() !== "") records.push(remainder);
+    remainder = "";
+  }
+  const parsedRecords = records.filter(record => record.trim() !== "").map(parseCsvRecord)
+    .filter(cells => cells.some(value => String(value).trim() !== ""));
+  return { records: parsedRecords, remainder };
+}
+
+export async function inspectRemoteCsvHeaders(env, body) {
+  const metadata = await inspectRemoteCsv(env, body);
+  const end = Math.min(metadata.size - 1, metadata.maxRangeBytes - 1);
+  const range = await fetchRemoteCsvRangeBytes(env, { ...body, identity: metadata.identity, version: metadata.version, size: metadata.size, start: 0, end });
+  const decoded = range.bytes.toString("utf8").replace(/^\uFEFF/, "");
+  const parsed = splitRemoteCsvRecords(decoded, end + 1 >= metadata.size);
+  if (!parsed.records.length) throw new Error("Uzak CSV başlık satırı ilk aktarım aralığında tamamlanamadı.");
+  return { ...metadata, headers: parsed.records[0].map((value, index) => String(value || "").trim().replace(/^\uFEFF/, "") || `column_${index + 1}`) };
 }

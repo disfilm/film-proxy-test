@@ -3,7 +3,7 @@
 import { getCurrentUserWithAdminBridge } from "./auth.js";
 import { processAdminTaskQueue } from "./admin-task-queue.js";
 import SETTINGS from "./settings.js";
-import { inspectRemoteCsv, fetchRemoteCsvRange } from "./remote-csv.js";
+import { inspectRemoteCsv, fetchRemoteCsvRangeBytes, inspectRemoteCsvHeaders, splitRemoteCsvRecords } from "./remote-csv.js";
 import { createHash } from "node:crypto";
 
 // === CORS: sadece method + header. Origin ve Credentials index.js son katmanı tarafından eklenir. ===
@@ -291,6 +291,43 @@ async function _upsertGlobalRows(env, rows, dataset, revision, atomicTail = null
 }
 
 export { _upsertGlobalRows };
+
+function decodeRemoteUtf8(bytes, previousTail = "") {
+  const prior = previousTail ? Buffer.from(previousTail, "base64") : Buffer.alloc(0);
+  const combined = Buffer.concat([prior, Buffer.from(bytes)]);
+  for (let trim = 0; trim <= 3; trim++) {
+    const cut = combined.length - trim;
+    if (cut < 0) continue;
+    try {
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(combined.subarray(0, cut));
+      return { text, tail: trim ? combined.subarray(cut).toString("base64") : "" };
+    } catch {}
+  }
+  throw new Error("Uzak CSV UTF-8 kodlaması geçersiz.");
+}
+
+function remoteCsvRows(records, headers) {
+  return records.map(cells => {
+    const raw = Object.fromEntries(headers.map((header, index) => [header, String(cells[index] ?? "").trim()]));
+    return { ...normalizeAdminCsvRow({ _raw_csv: raw }), _raw_csv: raw };
+  });
+}
+
+async function upsertRemoteImportBatch(env, session, rows, dataset, revision, chunkIndex, batchIndex) {
+  const startRow = Number(session.next_row || 0);
+  const endRow = startRow + rows.length;
+  const nowTs = Math.floor(Date.now() / 1000);
+  const prior = await env.DB.prepare("SELECT result_json FROM csv_import_session_chunks WHERE session_id=? AND chunk_index=?")
+    .bind(session.id, chunkIndex).first();
+  if (prior) return { session: await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=?").bind(session.id).first(), duplicate: true };
+  const result = await _upsertGlobalRows(env, rows, dataset, revision, counts => [
+    env.DB.prepare(`INSERT INTO csv_import_session_chunks (session_id, chunk_index, start_row, end_row, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
+      .bind(session.id, chunkIndex, startRow, endRow, JSON.stringify(counts), nowTs),
+    env.DB.prepare(`UPDATE csv_import_sessions SET next_row=?, inserted_rows=inserted_rows+?, skipped_rows=skipped_rows+?, invalid_fields=invalid_fields+?, error_log=NULL, status='running', updated_at=? WHERE id=? AND status='running'`)
+      .bind(endRow, counts.inserted, counts.skipped, counts.invalidFields, nowTs, session.id)
+  ]);
+  return { ...result, session: await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=?").bind(session.id).first(), duplicate: false };
+}
 
 export async function handleAdmin(request, env, ctx) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
@@ -1387,18 +1424,122 @@ export async function handleAdmin(request, env, ctx) {
     // TURSO TOPLU GÖREVLERİ SONU
     // ============================================================
 
+    if (path === "/hf-import/remote/headers" && request.method === "POST") {
+      let body;
+      try { body = await request.json(); } catch { return jsonErr("Geçersiz JSON", 400); }
+      try { return jsonRes(await inspectRemoteCsvHeaders(env, body)); }
+      catch (error) { return jsonErr(error.message || "Uzak CSV başlıkları okunamadı.", error.status || 400); }
+    }
+
+    if (path === "/hf-import/remote/import/start" && request.method === "POST") {
+      let body;
+      try { body = await request.json(); } catch { return jsonErr("Geçersiz JSON", 400); }
+      try {
+        const metadata = await inspectRemoteCsv(env, body);
+        if (String(body.identity || "") !== metadata.identity || String(body.version || "") !== metadata.version || Number(body.size) !== metadata.size) return jsonErr("Uzak CSV sürümü inceleme sırasında değişti; yeniden inceleyin.", 409);
+        const headers = Array.isArray(body.headers) ? body.headers.map(value => String(value)) : [];
+        if (!headers.length) return jsonErr("CSV başlıkları gerekli.", 400);
+        const headerReview = getAdminCsvHeaderReview(headers);
+        const confirmMatchingOnly = body.confirmMatchingOnly === true;
+        if ((!headerReview.matching.length || headerReview.unknown.length || headerReview.missing.length) && !confirmMatchingOnly) return jsonRes({ ok: false, reviewRequired: true, headerReview }, 409);
+        if (!headerReview.matching.length) return jsonErr("CSV içinde tanınan hiçbir sütun yok.", 400);
+        const sourceDataset = `remote:${metadata.identity}`;
+        const fileHash = createHash("sha256").update(`${metadata.identity}:${metadata.version}:${metadata.size}`).digest("hex");
+        const totalRowsPlaceholder = Number(SETTINGS.csvImport?.admin?.maxTotalRows || Number.MAX_SAFE_INTEGER);
+        const nowTs = Math.floor(Date.now() / 1000);
+        const sessionId = `acsv_${sess.user_id}_${fileHash.slice(0, 20)}`;
+        await env.DB.prepare(`INSERT OR IGNORE INTO csv_import_sessions
+          (id, owner_type, owner_id, list_type, file_hash, file_name, source_dataset, source_revision, total_rows, next_row, chunk_size, status, created_at, updated_at, file_bytes)
+          VALUES (?, 'admin', ?, '', ?, ?, ?, ?, ?, 0, 500, 'running', ?, ?, ?)`)
+          .bind(sessionId, sess.user_id, fileHash, metadata.fileName, sourceDataset, metadata.version, totalRowsPlaceholder, nowTs, nowTs, metadata.size).run();
+        let session = await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=? AND owner_type='admin' AND owner_id=?")
+          .bind(sessionId, sess.user_id).first();
+        if (!session) return jsonErr("Uzak CSV aktarım oturumu oluşturulamadı.", 500);
+        if (Number(session.file_bytes || 0) !== metadata.size || String(session.source_revision || "") !== metadata.version) return jsonErr("Aynı URL için önceki aktarımın dosya sürümü farklı; eski oturum güvenle sürdürülemez.", 409);
+        if (session.status === "completed") return jsonRes({ ok: true, completed: true, session, bytesRead: metadata.size, totalBytes: metadata.size });
+        if (["cancelled", "failed"].includes(String(session.status))) return jsonErr(`Önceki aktarım ${session.status} durumunda; bu oturum devam ettirilemez.`, 409);
+        await env.DB.prepare("UPDATE csv_import_sessions SET status='running', updated_at=? WHERE id=? AND status IN ('pending','stopped','running')")
+          .bind(nowTs, sessionId).run();
+        session = await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=?").bind(sessionId).first();
+        await env.DB.prepare(`INSERT OR IGNORE INTO remote_csv_import_jobs
+          (id, owner_id, session_id, source_identity, source_revision, file_size, next_byte, carry_text, utf8_tail, headers_json, confirm_matching_only, status, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, 0, '', '', ?, ?, 'running', ?, ?)`)
+          .bind(sessionId, sess.user_id, sessionId, metadata.identity, metadata.version, metadata.size, JSON.stringify(headers), confirmMatchingOnly ? 1 : 0, nowTs, nowTs).run();
+        const job = await env.DB.prepare("SELECT * FROM remote_csv_import_jobs WHERE id=? AND owner_id=?").bind(sessionId, sess.user_id).first();
+        if (!job || String(job.source_identity) !== metadata.identity || String(job.source_revision) !== metadata.version || Number(job.file_size) !== metadata.size) return jsonErr("Uzak CSV aktarım işi mevcut kaynakla uyuşmuyor.", 409);
+        return jsonRes({ ok: true, jobId: sessionId, session, bytesRead: Number(job.next_byte || 0), totalBytes: metadata.size, rowsProcessed: Number(session.next_row || 0), resumed: Number(job.next_byte || 0) > 0 });
+      } catch (error) { return jsonErr(error.message || "Uzak CSV aktarımı başlatılamadı.", error.status || 400); }
+    }
+
+    if (path === "/hf-import/remote/import/step" && request.method === "POST") {
+      let body;
+      try { body = await request.json(); } catch { return jsonErr("Geçersiz JSON", 400); }
+      const jobId = String(body.jobId || "");
+      try {
+        const job = await env.DB.prepare("SELECT * FROM remote_csv_import_jobs WHERE id=? AND owner_id=?").bind(jobId, sess.user_id).first();
+        if (!job) return jsonErr("Uzak CSV aktarım işi bulunamadı.", 404);
+        const session = await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=? AND owner_type='admin' AND owner_id=?").bind(job.session_id, sess.user_id).first();
+        if (!session) return jsonErr("CSV aktarım oturumu bulunamadı.", 404);
+        if (String(session.status) !== "running") return jsonErr(`CSV aktarım oturumu ${session.status} durumunda; önce yeniden başlatın.`, 409);
+        if (job.status === "completed" || session.status === "completed") return jsonRes({ ok: true, completed: true, bytesRead: Number(job.file_size), totalBytes: Number(job.file_size), rowsProcessed: Number(session.next_row), session });
+        if (Number(job.next_byte) >= Number(job.file_size)) return jsonErr("Uzak CSV işaretçisi dosya sonunu aştı.", 409);
+        const rangeSize = Number(SETTINGS.csvImport?.remote?.maxRangeBytes || 1048576);
+        const startByte = Number(job.next_byte);
+        const endByte = Math.min(Number(job.file_size) - 1, startByte + rangeSize - 1);
+        const range = await fetchRemoteCsvRangeBytes(env, { url: body.url, auth: body.auth || {}, identity: job.source_identity, version: job.source_revision, size: job.file_size, start: startByte, end: endByte });
+        const decoded = decodeRemoteUtf8(range.bytes, job.utf8_tail);
+        const eof = endByte + 1 >= Number(job.file_size);
+        const split = splitRemoteCsvRecords(String(job.carry_text || "") + decoded.text, eof);
+        const headers = safeJSON(job.headers_json, []);
+        let records = split.records;
+        let headerConsumed = Number(job.header_consumed || 0) === 1;
+        if (!headerConsumed && records.length) {
+          const found = records.shift().map((value, index) => String(value || "").trim().replace(/^\uFEFF/, "") || `column_${index + 1}`);
+          if (JSON.stringify(found) !== JSON.stringify(headers)) return jsonErr("Uzak CSV başlıkları aktarım sırasında değişti.", 409);
+          headerConsumed = true;
+        }
+        if (!headers.length) return jsonErr("Uzak CSV başlık satırı bulunamadı.", 400);
+        const rows = remoteCsvRows(records, headers);
+        const maxRows = 200;
+        let currentSession = session;
+        for (let offset = 0, batchNo = 0; offset < rows.length; offset += maxRows, batchNo++) {
+          const batch = rows.slice(offset, offset + maxRows);
+          const chunkIndex = startByte * 1000000 + batchNo;
+          const result = await upsertRemoteImportBatch(env, currentSession, batch, session.source_dataset, session.source_revision, chunkIndex, batchNo);
+          currentSession = result.session || currentSession;
+        }
+        const nextByte = endByte + 1;
+        const nextCarry = split.remainder;
+        const nextTail = decoded.tail;
+        const nowTs = Math.floor(Date.now() / 1000);
+        if (eof) {
+          if (nextCarry || nextTail) return jsonErr("Uzak CSV dosyasının son satırı güvenli biçimde çözümlenemedi.", 400);
+          if (!Number(currentSession.next_row || 0)) return jsonErr("CSV içinde veri satırı bulunamadı.", 400);
+          await env.DB.batch([
+            env.DB.prepare("UPDATE remote_csv_import_jobs SET next_byte=?, carry_text='', utf8_tail='', header_consumed=?, status='completed', updated_at=? WHERE id=? AND owner_id=?")
+              .bind(nextByte, headerConsumed ? 1 : 0, nowTs, jobId, sess.user_id),
+            env.DB.prepare("UPDATE csv_import_sessions SET total_rows=next_row, status='completed', updated_at=?, finished_at=?, error_log=NULL WHERE id=? AND owner_type='admin' AND owner_id=?")
+              .bind(nowTs, nowTs, session.id, sess.user_id)
+          ]);
+          currentSession = await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=?").bind(session.id).first();
+          return jsonRes({ ok: true, completed: true, bytesRead: nextByte, totalBytes: Number(job.file_size), rowsProcessed: Number(currentSession.next_row), session: currentSession });
+        }
+        await env.DB.prepare("UPDATE remote_csv_import_jobs SET next_byte=?, carry_text=?, utf8_tail=?, header_consumed=?, updated_at=? WHERE id=? AND owner_id=? AND status='running'")
+          .bind(nextByte, nextCarry, nextTail, headerConsumed ? 1 : 0, nowTs, jobId, sess.user_id).run();
+        currentSession = await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=?").bind(session.id).first();
+        return jsonRes({ ok: true, completed: false, bytesRead: nextByte, totalBytes: Number(job.file_size), rowsProcessed: Number(currentSession.next_row), session: currentSession });
+      } catch (error) {
+        const message = String(error.message || "Uzak CSV aktarım adımı başarısız.").replace(/[\r\n]+/g, " ").slice(0, 1000);
+        if (jobId) await env.DB.prepare("UPDATE csv_import_sessions SET error_log=?, updated_at=? WHERE id=? AND owner_type='admin' AND owner_id=? AND status='running'").bind(message, Math.floor(Date.now()/1000), jobId, sess.user_id).run().catch(() => {});
+        return jsonErr(message, error.status || 500);
+      }
+    }
+
     if (path === "/hf-import/remote/inspect" && request.method === "POST") {
       let body;
       try { body = await request.json(); } catch { return jsonErr("Geçersiz JSON", 400); }
       try { return jsonRes(await inspectRemoteCsv(env, body)); }
       catch (error) { return jsonErr(error.message || "Uzak CSV adresi incelenemedi.", error.status || 400); }
-    }
-
-    if (path === "/hf-import/remote/range" && request.method === "POST") {
-      let body;
-      try { body = await request.json(); } catch { return jsonErr("Geçersiz JSON", 400); }
-      try { return jsonRes(await fetchRemoteCsvRange(env, body)); }
-      catch (error) { return jsonErr(error.message || "Uzak CSV parçası alınamadı.", error.status || 400); }
     }
 
     if (path === "/hf-import/schema" && request.method === "GET") {
