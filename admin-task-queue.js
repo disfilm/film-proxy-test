@@ -12,7 +12,7 @@ function csvValuePresent(value) {
 }
 export function csvImportedProfileFields(data) {
   const out = {};
-  for (const key of ["original_language", "spoken_languages", "overview", "keywords", "production_companies", "budget", "revenue", "adult", "poster_path", "backdrop_path"]) {
+  for (const key of ["original_language", "spoken_languages", "overview", "keywords", "production_companies", "budget", "revenue", "adult", "poster_path", "backdrop_path", "vote_average", "vote_count"]) {
     if (csvValuePresent(data?.[key])) out[key] = data[key];
   }
   if (Array.isArray(data?.writers) && data.writers.length) out.writers = data.writers.map(name => ({ name: String(name).trim(), profile_path: null })).filter(person => person.name);
