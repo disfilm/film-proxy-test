@@ -7,7 +7,7 @@ import { Blob } from "node:buffer";
 import { csvImportedProfileFields } from "../admin-task-queue.js";
 import { normalizeRemoteUrl, assertPublicAddress, authHeaders } from "../remote-csv.js";
 
-const frontendRoot = new URL("../../frontend/", import.meta.url);
+const frontendRoot = new URL("../../disfilm.github.io-main/", import.meta.url);
 async function getUIInternal() {
   const source = await readFile(new URL("user-ui2.js", frontendRoot), "utf8");
   const window = { FILM_OPTIONS: { api: { baseUrl: "https://example.test" } }, UserUI: {}, ARTICLE_MOVIE: new WeakMap() };
@@ -88,9 +88,10 @@ test("remote CSV URL validation blocks insecure, credential-bearing and private 
   assert.equal(hf.pathname, "/VefaEser/film-kesif-data/resolve/main/films.csv");
 });
 
-test("remote auth supports Basic/Bearer while Hugging Face only receives the server HF_TOKEN", () => {
+test("remote auth supports Basic/Bearer and Hugging Face user tokens with server-secret fallback", () => {
   const hfUrl = new URL("https://huggingface.co/datasets/VefaEser/film-kesif-data/resolve/main/films.csv");
-  assert.equal(authHeaders({ HF_TOKEN: "server-secret" }, hfUrl, { mode: "bearer", token: "user-secret" }).Authorization, undefined);
+  assert.equal(authHeaders({ HF_TOKEN: "server-secret" }, hfUrl, { mode: "bearer", token: "user-secret" }).Authorization, "Bearer user-secret");
+  assert.equal(authHeaders({}, hfUrl, { hfToken: "user-secret" }).Authorization, "Bearer user-secret");
   assert.equal(authHeaders({ HF_TOKEN: "server-secret" }, hfUrl, { mode: "none" }, true).Authorization, "Bearer server-secret");
   const generic = new URL("https://data.example.org/films.csv");
   assert.equal(authHeaders({}, generic, { mode: "basic", username: "user", password: "pass" }).Authorization, `Basic ${Buffer.from("user:pass").toString("base64")}`);
