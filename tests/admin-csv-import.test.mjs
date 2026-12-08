@@ -21,6 +21,22 @@ test('header validator accepts exact configured names only and separates unknown
   assert.ok(result.missing.some(field => field.key === 'spoken_languages'));
 });
 
+
+test('TMDB rating/votes aliases and cast column are recognized and converted to canonical fields', async () => {
+  const headers = getAdminCsvHeaderReview(['tmdb_rating', 'tmdb_votes', 'cast']);
+  assert.deepEqual(headers.matching, ['tmdb_rating', 'tmdb_votes', 'cast']);
+  assert.deepEqual(headers.unknown, []);
+  const row = normalizeAdminCsvRow({ _raw_csv: {
+    tmdb_rating: '7.8', tmdb_votes: '125000', cast: 'Actor One, Actor Two'
+  }});
+  assert.equal(row.vote_average, 7.8);
+  assert.equal(row.vote_count, 125000);
+  assert.deepEqual(row.cast_names, ['Actor One', 'Actor Two']);
+  const taskQueue = await readFile(new URL('../admin-task-queue.js', import.meta.url), 'utf8');
+  assert.match(taskQueue, /"vote_average", "vote_count"/);
+  assert.match(taskQueue, /data\?\.cast_names[\s\S]*?out\.cast/);
+});
+
 test('CSV adapters split lists on commas only, preserve multiword terms and order', () => {
   const row = normalizeAdminCsvRow({ _raw_csv: {
     spoken_languages: 'English, Brazilian Portuguese, Japanese',

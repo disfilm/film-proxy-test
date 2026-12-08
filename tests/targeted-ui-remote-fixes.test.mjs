@@ -60,3 +60,16 @@ test('search appends new cards and keeps discovery order unless user selects a n
   assert.match(source, /option value="discovery">Bulunma sırası/);
   assert.match(source, /imdb_rating\.desc/);
 });
+
+
+test('IMDb badge and refresh control stay in one nowrap group; year and runtime share a row', async () => {
+  const render = await read('../../disfilm.github.io-main/app-render.js');
+  const css = await read('../../disfilm.github.io-main/styles.css');
+  assert.match(render, /rating-badge-wrap imdb-rating-wrap[\s\S]*?imdb_rating_bundle/);
+  assert.match(render, /const yearHtml[\s\S]*?film-year/);
+  assert.match(render, /const runtimeHtml[\s\S]*?film-runtime/);
+  assert.match(render, /film-year-runtime\">\$\{yearHtml\}\$\{runtimeHtml\}/);
+  assert.match(css, /\.film-meta-line \{ display: flex; flex-direction:row; flex-wrap:wrap; align-items:center;/);
+  assert.match(css, /\.imdb-rating-wrap\{flex:0 0 auto;\}/);
+  assert.match(css, /\.film-year-runtime\{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;flex:0 0 auto;\}/);
+});
