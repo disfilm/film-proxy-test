@@ -603,10 +603,30 @@ function outputLanguageInstruction(language) {
   return `\n\nOUTPUT LANGUAGE: Write all human-readable explanations, reasons, summaries, and descriptive text in ${names[language] || names.tr}. Preserve movie titles, proper names, IDs, JSON keys, fixed taxonomy slugs, enum values, and machine-readable identifiers exactly as specified. Do not translate identifiers or alter the required JSON schema.`;
 }
 
+export async function persistWithoutStopping(errors, operation, write, state = null) {
+  if (state) state.attempted = (state.attempted || 0) + 1;
+  try {
+    await write();
+    if (state) state.succeeded = (state.succeeded || 0) + 1;
+    return true;
+  } catch (error) {
+    const message = String(error?.message || error).slice(0, 300);
+    errors.push({ operation, error: message });
+    console.warn(`[research-persistence] ${operation}:`, message);
+    return false;
+  }
+}
+
 export async function handleResearchStream(env, body, controller, signal) {
   const aiInstruction = normalizeAiInstruction(body);
   const enc = new TextEncoder();
   const outputLanguage = normalizeOutputLanguage(body);
+  const persistenceErrors = [];
+  const persistenceState = { attempted: 0, succeeded: 0 };
+  const safePutFieldRowsBatch = (...args) => persistWithoutStopping(persistenceErrors, "field-rows-batch", () => putFieldRowsBatch(...args), persistenceState);
+  const safePutProfileRowsBatch = (...args) => persistWithoutStopping(persistenceErrors, "profile-rows-batch", () => putProfileRowsBatch(...args), persistenceState);
+  const safePutFilterCacheStat = (...args) => persistWithoutStopping(persistenceErrors, "filter-cache-stat", () => putFilterCacheStat(...args), persistenceState);
+  const safePutVerdictsBatch = (...args) => persistWithoutStopping(persistenceErrors, "verdicts-batch", () => putVerdictsBatch(...args), persistenceState);
 
   const send = obj => {
     controller.enqueue(enc.encode(`data: ${JSON.stringify(obj)}\n\n`));
@@ -1043,7 +1063,7 @@ export async function handleResearchStream(env, body, controller, signal) {
     }
 
     if (allCoveredFields.length) {
-      await putFieldRowsBatch(env, allCoveredFields);
+      await safePutFieldRowsBatch(env, allCoveredFields);
     }
 
     for (const p of prepared) {
@@ -1096,7 +1116,7 @@ export async function handleResearchStream(env, body, controller, signal) {
         }));
 
         if (subFields.length) {
-          await putFieldRowsBatch(env, subFields);
+          await safePutFieldRowsBatch(env, subFields);
         }
       }
     }
@@ -1225,7 +1245,7 @@ export async function handleResearchStream(env, body, controller, signal) {
         }
 
         if (wikiCovered.length) {
-          await putFieldRowsBatch(env, wikiCovered);
+          await safePutFieldRowsBatch(env, wikiCovered);
         }
       }
     }
@@ -1516,7 +1536,7 @@ export async function handleResearchStream(env, body, controller, signal) {
 
           // DB yazma hatası AI hatası gibi ele alınmaz.
           if (llmCovered.length) {
-            await putFieldRowsBatch(env, llmCovered);
+            await safePutFieldRowsBatch(env, llmCovered);
           }
         }
       }
@@ -1570,7 +1590,7 @@ export async function handleResearchStream(env, body, controller, signal) {
         schemaVersion: SCHEMA_VERSION, taxonomyVersion: TAXONOMY_VERSION,
         signatureVersioned: true, ...cacheStat, instructionHash
       }));
-      await putFilterCacheStat(env, cacheStat);
+      await safePutFilterCacheStat(env, cacheStat);
 
       if (cacheMisses.length) {
         const newVerdicts = [];
@@ -1640,7 +1660,7 @@ export async function handleResearchStream(env, body, controller, signal) {
         }
 
         if (newVerdicts.length) {
-          await putVerdictsBatch(env, newVerdicts, signature);
+          await safePutVerdictsBatch(env, newVerdicts, signature);
         }
       }
     }
@@ -1799,10 +1819,19 @@ export async function handleResearchStream(env, body, controller, signal) {
     }
 
     if (profileUpdates.length) {
-      await putProfileRowsBatch(env, profileUpdates, forceRefresh);
+      await safePutProfileRowsBatch(env, profileUpdates, forceRefresh);
     }
 
-    send({ type: "done", movies: results });
+    for (const result of results) {
+      result._persistence_status = persistenceErrors.length ? "not_saved" : persistenceState.attempted ? "saved" : "not_needed";
+      result._persistence_errors = persistenceErrors.length ? persistenceErrors.slice() : null;
+    }
+    send({ type: "done", movies: results, persistence: {
+      status: persistenceErrors.length ? "partial_or_failed" : persistenceState.attempted ? "saved" : "not_needed",
+      attempted: persistenceState.attempted,
+      succeeded: persistenceState.succeeded,
+      errors: persistenceErrors
+    } });
   } catch (err) {
     console.error("handleResearchStream fatal:", err);
 
@@ -1898,6 +1927,10 @@ export async function handleMovieDetails(env, body, signal) {
   const outputLanguage = normalizeOutputLanguage(body);
   movie._uiLanguage = outputLanguage;
   const movieId = movieKey(movie);
+  const persistenceErrors = [];
+  const persistenceState = { attempted: 0, succeeded: 0 };
+  const safePutFieldRows = (...args) => persistWithoutStopping(persistenceErrors, "field-rows", () => putFieldRows(...args), persistenceState);
+  const safePutProfileRow = (...args) => persistWithoutStopping(persistenceErrors, "profile-row", () => putProfileRow(...args), persistenceState);
 
   const existing = await getProfileRow(env, movieId);
   const fieldRows = await getFieldRows(env, movieId);
@@ -1993,7 +2026,7 @@ export async function handleMovieDetails(env, body, signal) {
   const targetedSourceCovered = new Set();
   const sourceHasFreshValue = new Set();
   if (importedApplied.length) {
-    await putFieldRows(env, movieId, importedApplied, Object.fromEntries(importedApplied.map(field => [field, "csv"])), Object.fromEntries(importedApplied.map(field => [field, CONFIDENCE.STATIC])));
+    await safePutFieldRows(env, movieId, importedApplied, Object.fromEntries(importedApplied.map(field => [field, "csv"])), Object.fromEntries(importedApplied.map(field => [field, CONFIDENCE.STATIC])));
   }
   if (targetedRefresh && (requestedOnlyFields.includes("site_rating") || requestedOnlyFields.includes("site_rating_count"))) {
     targetedSourceCovered.add("site_rating");
@@ -2009,7 +2042,7 @@ export async function handleMovieDetails(env, body, signal) {
       if (siteRating?.count != null) { profile.site_rating_count = siteRating.count; siteFields.push("site_rating_count"); sourceHasFreshValue.add("site_rating_count"); }
       if (siteFields.length) {
         dirty = true;
-        await putFieldRows(env, movieId, siteFields, Object.fromEntries(siteFields.map(field => [field, "site"])), Object.fromEntries(siteFields.map(field => [field, CONFIDENCE.STATIC])));
+        await safePutFieldRows(env, movieId, siteFields, Object.fromEntries(siteFields.map(field => [field, "site"])), Object.fromEntries(siteFields.map(field => [field, CONFIDENCE.STATIC])));
       }
     } catch (error) { sourceErrors.push({ source: "site", error: String(error?.message || error).slice(0, 240) }); }
   }
@@ -2028,7 +2061,7 @@ export async function handleMovieDetails(env, body, signal) {
       }
       if (fields.length) {
         dirty = true;
-        await putFieldRows(env, movieId, fields, Object.fromEntries(fields.map(field => [field, "wikidata"])), Object.fromEntries(fields.map(field => [field, CONFIDENCE.WIKIDATA])));
+        await safePutFieldRows(env, movieId, fields, Object.fromEntries(fields.map(field => [field, "wikidata"])), Object.fromEntries(fields.map(field => [field, CONFIDENCE.WIKIDATA])));
       }
     }
 
@@ -2037,7 +2070,7 @@ export async function handleMovieDetails(env, body, signal) {
         const result = await filmmapLocations(env, movie, signal);
         if (Array.isArray(result?.locations) && result.locations.length) {
           profile.filmmap_locations = result.locations; dirty = true; targetedSourceCovered.add("filmmap_locations");
-          await putFieldRows(env, movieId, ["filmmap_locations"], { filmmap_locations: "filmmap" }, { filmmap_locations: CONFIDENCE.STATIC });
+          await safePutFieldRows(env, movieId, ["filmmap_locations"], { filmmap_locations: "filmmap" }, { filmmap_locations: CONFIDENCE.STATIC });
         } else if (result?.error) sourceErrors.push({ source: "filmmap", error: String(result.error).slice(0, 240) });
       } catch (error) { sourceErrors.push({ source: "filmmap", error: String(error?.message || error).slice(0, 240) }); }
     }
@@ -2063,7 +2096,7 @@ export async function handleMovieDetails(env, body, signal) {
           }
           if (fields.length) {
             dirty = true;
-            await putFieldRows(env, movieId, fields, Object.fromEntries(fields.map(field => [field, "metatake"])), Object.fromEntries(fields.map(field => [field, CONFIDENCE.STATIC])));
+            await safePutFieldRows(env, movieId, fields, Object.fromEntries(fields.map(field => [field, "metatake"])), Object.fromEntries(fields.map(field => [field, CONFIDENCE.STATIC])));
           }
         }
       } catch (error) { sourceErrors.push({ source: "metatake", error: String(error?.message || error).slice(0, 240) }); }
@@ -2076,7 +2109,7 @@ export async function handleMovieDetails(env, body, signal) {
       const result = await enrichCustomStreaming(env, movie, platforms, fieldOptions.useAI !== false, signal);
       if (Array.isArray(result) && result.length) {
         profile.streaming_custom_results = result; dirty = true; targetedSourceCovered.add("streaming_custom_results"); sourceHasFreshValue.add("streaming_custom_results");
-        await putFieldRows(env, movieId, ["streaming_custom_results"], { streaming_custom_results: "tavily" }, { streaming_custom_results: CONFIDENCE.STATIC });
+        await safePutFieldRows(env, movieId, ["streaming_custom_results"], { streaming_custom_results: "tavily" }, { streaming_custom_results: CONFIDENCE.STATIC });
       }
     }
   }
@@ -2199,7 +2232,7 @@ export async function handleMovieDetails(env, body, signal) {
       }
       if (staticMDBFields.length) {
         profile.mdblist = next; dirty = true;
-        await putFieldRows(env, movieId, [...new Set(staticMDBFields)], Object.fromEntries([...new Set(staticMDBFields)].map(field => [field, "mdblist"])), Object.fromEntries([...new Set(staticMDBFields)].map(field => [field, CONFIDENCE.STATIC])));
+        await safePutFieldRows(env, movieId, [...new Set(staticMDBFields)], Object.fromEntries([...new Set(staticMDBFields)].map(field => [field, "mdblist"])), Object.fromEntries([...new Set(staticMDBFields)].map(field => [field, CONFIDENCE.STATIC])));
       }
     }
 
@@ -2226,7 +2259,7 @@ export async function handleMovieDetails(env, body, signal) {
     }
     if (targetedRefresh && classic.updates?.omdb_ratings) {
       const checkedOMDbFields = requestedOnlyFields.filter(field => (field === "imdbRating" || field === "imdbVotes") && profile[field] == null);
-      if (checkedOMDbFields.length) await putFieldRows(env, movieId, checkedOMDbFields, Object.fromEntries(checkedOMDbFields.map(field => [field, "omdb"])), Object.fromEntries(checkedOMDbFields.map(field => [field, CONFIDENCE.STATIC])));
+      if (checkedOMDbFields.length) await safePutFieldRows(env, movieId, checkedOMDbFields, Object.fromEntries(checkedOMDbFields.map(field => [field, "omdb"])), Object.fromEntries(checkedOMDbFields.map(field => [field, CONFIDENCE.STATIC])));
     }
 
     if (classic.errors?.length) {
@@ -2245,7 +2278,7 @@ export async function handleMovieDetails(env, body, signal) {
       confLookup[f] = CONFIDENCE.STATIC;
     }
 
-    await putFieldRows(
+    await safePutFieldRows(
       env,
       movieId,
       covered,
@@ -2340,7 +2373,7 @@ export async function handleMovieDetails(env, body, signal) {
         }
 
         // Kritik DB yazımı: hata yakalanıp kaynak hatası olarak gizlenmez.
-        await putFieldRows(
+        await safePutFieldRows(
           env,
           movieId,
           covered,
@@ -2416,7 +2449,7 @@ export async function handleMovieDetails(env, body, signal) {
       }
 
       // Kritik DB yazımı: hata yakalanıp kaynak hatası olarak gizlenmez.
-      await putFieldRows(
+      await safePutFieldRows(
         env,
         movieId,
         covered,
@@ -2480,7 +2513,7 @@ export async function handleMovieDetails(env, body, signal) {
           if (field === "imdbVotes") profile[field] = String(profile[field]);
         }
         dirty = true;
-        await putFieldRows(env, movieId, [field], { [field]: "llm" }, { [field]: CONFIDENCE.LLM });
+        await safePutFieldRows(env, movieId, [field], { [field]: "llm" }, { [field]: CONFIDENCE.LLM });
       } catch (error) {
         sourceErrors.push({ source: "llm-field-fallback", field, error: String(error?.message || error).slice(0, 240) });
       }
@@ -2512,7 +2545,7 @@ export async function handleMovieDetails(env, body, signal) {
       dirty = true;
 
       // Kaynak verisi geldiyse alan kaydı zorunludur.
-      await putFieldRows(
+      await safePutFieldRows(
         env,
         movieId,
         ["dialogue_density_subtitle"],
@@ -2536,7 +2569,7 @@ export async function handleMovieDetails(env, body, signal) {
   }
 
   if (dirty || forceAll) {
-    await putProfileRow(
+    await safePutProfileRow(
       env,
       movieId,
       movie.title || profile.title || profile.original_title,
@@ -2601,6 +2634,13 @@ export async function handleMovieDetails(env, body, signal) {
   if (sourceErrors.length) {
     merged._source_errors = sourceErrors;
   }
+  merged._persistence_status = persistenceErrors.length ? "not_saved" : persistenceState.attempted ? "saved" : "not_needed";
+  merged._persistence_errors = persistenceErrors.length ? persistenceErrors : null;
 
-  return { movie: merged };
+  return { movie: merged, persistence: {
+    status: persistenceErrors.length ? "partial_or_failed" : persistenceState.attempted ? "saved" : "not_needed",
+    attempted: persistenceState.attempted,
+    succeeded: persistenceState.succeeded,
+    errors: persistenceErrors
+  } };
 }
