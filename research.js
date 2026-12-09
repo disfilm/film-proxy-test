@@ -220,7 +220,7 @@ async function classifyBatch(
     800,
     useSearch,
     signal,
-    { ...context, method: "stage1", hasSemantic: true, maxAttempts: 3 }
+    { ...context, method: "stage1", hasSemantic: true, priority: "critical", maxAttempts: 3 }
   );
 
   const arr = extractJSONArray(raw) || [];
@@ -277,6 +277,7 @@ async function fillDetailsBatch(
         ...Object.fromEntries(Object.entries(context).filter(([key]) => key !== "aiInstruction")),
         aiInstructionLength: userInstruction.length,
         method: context.method || "stage2",
+        priority: context.priority || "normal",
         hasSemantic: true,
         maxAttempts: 3,
         timeoutMs: context.timeoutMs
@@ -548,6 +549,7 @@ async function queryIndependentFieldWithAI(env, movie, field, signal, context = 
   const raw = await callLLMWithFallback(env, prompt, 1400, false, signal, {
     movie_id: context.movie_id || String(movie.id),
     method: "independent-field-refresh",
+    priority: "high",
     hasSemantic: true,
     maxAttempts: 3,
     timeoutMs: 30000

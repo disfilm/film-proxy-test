@@ -26,7 +26,15 @@ function normalizeResult(result) {
   };
 }
 
-export function createTursoAdapterWithClient(env, useTest, createClient) {
+export function createTursoAdapterWithClient(env, useTest, createClient, options = {}) {
+  const readOnly = options.readOnly === true;
+  const assertReadable = sql => {
+    if (!readOnly) return;
+    const normalized = String(sql || "").replace(/--[^\n]*/g, " ").replace(/\/\*[\s\S]*?\*\//g, " ").trim();
+    if (!/^(?:SELECT|EXPLAIN)\b/i.test(normalized) || /;\s*\S/.test(normalized)) {
+      throw new Error("Turso salt okunur modda: yalnızca tek SELECT/EXPLAIN sorgusuna izin verilir.");
+    }
+  };
   const url = String(
     useTest
       ? env.TEST_TURSO_DATABASE_URL || ""
@@ -54,6 +62,7 @@ export function createTursoAdapterWithClient(env, useTest, createClient) {
       throw new TypeError("SQL sorgusu boş veya geçersiz.");
     }
 
+    assertReadable(sql);
     let args = [];
     const statement = {
       get sql() { return sql; },
@@ -93,6 +102,7 @@ export function createTursoAdapterWithClient(env, useTest, createClient) {
             `batch() içindeki ${index + 1}. SQL ifadesi boş.`
           );
         }
+        assertReadable(statement);
         return { sql: statement, args: [] };
       }
 
@@ -106,6 +116,7 @@ export function createTursoAdapterWithClient(env, useTest, createClient) {
         );
       }
 
+      assertReadable(statement.sql);
       return {
         sql: statement.sql,
         args: Array.isArray(statement.args) ? [...statement.args] : []
@@ -113,7 +124,7 @@ export function createTursoAdapterWithClient(env, useTest, createClient) {
     });
 
     if (!queries.length) return [];
-    const results = await client.batch(queries, "write");
+    const results = await client.batch(queries, readOnly ? "read" : "write");
     return results.map(normalizeResult);
   }
 
@@ -121,6 +132,7 @@ export function createTursoAdapterWithClient(env, useTest, createClient) {
     prepare,
     batch,
     async exec(sql) {
+      assertReadable(sql);
       return client.execute(sql);
     }
   };

@@ -7,7 +7,7 @@ import { corsHeaders } from "./cors.js";
 import SETTINGS from "./settings.js";
 import { getFilterVerdictDiagnostics, getProfileRow } from "./db.js";
 import { SCHEMA_VERSION, TAXONOMY_VERSION } from "./fields.config.js";
-import { testGeminiApiKey, testGroqApiKey } from "./llm.js";
+import { testGeminiApiKey, testGroqApiKey, testCloudflareAi } from "./llm.js";
 import { handleAuth, getCurrentUserWithAdminBridge } from "./auth.js";
 import { handleUser } from "./users.js";
 import { handleSocial } from "./social.js";
@@ -262,7 +262,7 @@ async function handleRequest(request, env, ctx) {
     path === "/llm-interactions";
 
   if (dbRequired && !env.DB) {
-    return jsonError("Seçilen ortamın Turso veritabanına bağlanılamadı.", 503);
+    return jsonError(env.DB_INIT_ERROR || "Seçilen uygulama veritabanına bağlanılamadı.", 503);
   }
 
   if (_u.pathname.startsWith("/eksi/reviews/")) {
@@ -474,30 +474,30 @@ try {
         geminiKeys: [
           !!env.GEMINI_API_KEY_1,
           !!env.GEMINI_API_KEY_2,
-          !!env.GEMINI_API_KEY_3
+          !!env.GEMINI_API_KEY_3,
+          !!env.GEMINI_API_KEY_4
         ],
+        cloudflareWorkersAI: {
+          configured: !!(env.CFWAI_API_KEY_1 && env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_GATEWAY_ID),
+          gatewayConfigured: !!env.CLOUDFLARE_GATEWAY_ID
+        },
         adminToken: !!env.ADMIN_TOKEN,
         metatake: true,
         filmmap: true,
         staticOptions: true,
-        d1: false,
-        d1Disabled: true,
-        turso: !!(
-          (env.IS_TEST_ENV ? env.TEST_TURSO_DATABASE_URL : env.TURSO_DATABASE_URL) &&
-          (env.IS_TEST_ENV ? env.TEST_TURSO_AUTH_TOKEN : env.TURSO_AUTH_TOKEN)
-        ),
-        tursoConfigured: !!(
-          (env.IS_TEST_ENV ? env.TEST_TURSO_DATABASE_URL : env.TURSO_DATABASE_URL) &&
-          (env.IS_TEST_ENV ? env.TEST_TURSO_AUTH_TOKEN : env.TURSO_AUTH_TOKEN)
-        ),
-        tursoConnected: await (async () => {
-          try {
-            return Number((await env.DB.prepare("SELECT 1 AS ok").first())?.ok) === 1;
-          } catch {
-            return false;
-          }
+        d1: !!env.DB && env.DB_ARCHITECTURE_MODE === "dual",
+        d1Configured: !!(env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_D1_DATABASE_ID && env.CLOUDFLARE_D1_API_TOKEN),
+        d1Connected: await (async () => {
+          if (env.DB_ARCHITECTURE_MODE !== "dual" || !env.DB) return false;
+          try { return Number((await env.DB.prepare("SELECT 1 AS ok").first())?.ok) === 1; } catch { return false; }
         })(),
-        dbType: "turso",
+        turso: !!(env.TEST_TURSO_DATABASE_URL && env.TEST_TURSO_AUTH_TOKEN),
+        tursoConfigured: !!(env.TEST_TURSO_DATABASE_URL && env.TEST_TURSO_AUTH_TOKEN),
+        tursoConnected: await (async () => {
+          try { return Number((await env.TURSO_DB.prepare("SELECT 1 AS ok").first())?.ok) === 1; } catch { return false; }
+        })(),
+        dbArchitectureMode: env.DB_ARCHITECTURE_MODE || "dual",
+        dbType: env.DB_ARCHITECTURE_MODE === "turso" ? "turso" : "d1+turso-readonly",
         defaultMinImdbVotes: 100,
         keyHealth
       });
@@ -567,7 +567,7 @@ try {
 
     // Her LLM anahtarını ayrı ayrı gerçek, düşük çıktılı istekle test eder.
     // Yalnızca yönetici oturumu/Bearer token erişebilir; anahtar ve ham sağlayıcı
-    // hata gövdeleri hiçbir zaman istemciye döndürülmez. Veritabanına yazmaz.
+    // hata gövdeleri istemciye döndürülmez. Cloudflare testi yalnızca Neuron sayaçlarını günceller.
     if (url.pathname === "/admin/llm-key-test") {
       if (request.method !== "POST") {
         return new Response(JSON.stringify({ ok: false, error: "POST gerekli." }), {
@@ -581,23 +581,26 @@ try {
       const geminiModel = env.GEMINI_MODEL || GEMINI_MODEL_DEFAULT;
       const groqModel = env.GROQ_MODEL || GROQ_MODEL_DEFAULT;
       const jobs = [
-        ...[env.GEMINI_API_KEY_1, env.GEMINI_API_KEY_2, env.GEMINI_API_KEY_3].map((key, index) => ({
+        ...[env.GEMINI_API_KEY_1, env.GEMINI_API_KEY_2, env.GEMINI_API_KEY_3, env.GEMINI_API_KEY_4].map((key, index) => ({
           provider: "gemini", keyIndex: index + 1, key, model: geminiModel
         })),
         ...[env.GROQ_API_KEY_1, env.GROQ_API_KEY_2, env.GROQ_API_KEY_3].map((key, index) => ({
           provider: "groq", keyIndex: index + 1, key, model: groqModel
-        }))
+        })),
+        { provider: "cloudflare", keyIndex: 1, key: env.CFWAI_API_KEY_1, model: env.CLOUDFLARE_AI_MODEL || SETTINGS.llm.cloudflare.defaultModel }
       ];
 
       const results = await Promise.all(jobs.map(async job => {
         const base = { provider: job.provider, key: `KEY_${job.keyIndex}`, model: job.model };
-        if (!job.key || !String(job.key).trim()) return { ...base, ok: false, status: "not_configured" };
+        if (!job.key || !String(job.key).trim() || (job.provider === "cloudflare" && !(env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_GATEWAY_ID))) return { ...base, ok: false, status: "not_configured" };
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 18000);
         try {
           const tested = job.provider === "gemini"
             ? await testGeminiApiKey(env, job.key, job.model, controller.signal)
-            : await testGroqApiKey(env, job.key, job.model, controller.signal);
+            : job.provider === "groq"
+              ? await testGroqApiKey(env, job.key, job.model, controller.signal)
+              : await testCloudflareAi(env, job.model, controller.signal);
           return { ...base, model: tested.model, modelsTried: tested.modelsTried, ok: true, status: "working", latencyMs: tested.latencyMs };
         } catch (error) {
           const messageStatus = String(error?.message || "").match(/HTTP\s+(\d{3})/i);
@@ -744,14 +747,14 @@ try {
       });
     }
 
-    // Turso teşhisi (geriye uyumluluk için eski /admin/d1-diag yolu da kabul edilir).
+    // Uygulama veritabanı teşhisi (eski /admin/turso-diag yolu geriye uyumluluk için korunur).
     if (
       ["/admin/turso-diag", "/admin/d1-diag"].includes(url.pathname) &&
       request.method === "GET"
     ) {
       const auth = await requireAdminEither(env, request);
       if (!auth) return jsonError("Yetkisiz.", 401);
-      if (!env.DB) return jsonError("Turso bağlantısı yok", 503);
+      if (!env.DB) return jsonError("D1 uygulama veritabanı bağlantısı yok", 503);
 
       const nowSec = Math.floor(Date.now() / 1000);
       const windowSec = 24 * 3600;
@@ -832,7 +835,7 @@ try {
         ).first())?.m || null;
       } catch {}
 
-      const warnings = []; // Turso: günlük yazma limiti yok.
+      const warnings = [];
 
       return response({
         ok: true,
@@ -1253,17 +1256,26 @@ export default {
 
     if (!Object.prototype.hasOwnProperty.call(env || {}, "DB")) {
       try {
-        // Cloudflare Worker için yalnızca web istemcisi kullanılır.
-        // Node/Vercel/Cloud Run DB adaptörünü kendi giriş dosyası enjekte eder.
         const { createTursoAdapter } = await import("./turso-adapter.js");
-        appEnv.DB = createTursoAdapter(env, true);
+        if (String(env.DB_ARCHITECTURE_MODE || "dual").toLowerCase() === "turso") {
+          appEnv.DB = createTursoAdapter(env, true);
+          appEnv.TURSO_DB = appEnv.DB;
+        } else {
+          // Cloudflare Cron Worker doğrudan uygulama veritabanı değildir.
+          // Dual modda D1 erişimi Vercel girişinde kurulamadıysa Turso'ya yazma fallback'i yapılmaz.
+          appEnv.DB = null;
+          appEnv.TURSO_DB = createTursoAdapter(env, true, { readOnly: true });
+        }
       } catch (e) {
         appEnv.DB = null;
-        console.error("[turso-adapter-init] TEST DB", e?.stack || e);
+        appEnv.TURSO_DB = null;
+        console.error("[database-adapter-init] TEST DB", e?.stack || e);
       }
     } else {
-      // Node giriş noktalarının enjekte ettiği DB nesnesini koru.
       appEnv.DB = env.DB;
+      appEnv.TURSO_DB = String(env.DB_ARCHITECTURE_MODE || "dual").toLowerCase() === "dual"
+        ? (env.TURSO_DB || null)
+        : (env.TURSO_DB || env.DB);
     }
 
     try {

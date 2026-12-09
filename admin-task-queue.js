@@ -1,4 +1,4 @@
-// Durable, at-least-once admin task queue backed by Turso.
+// Durable, at-least-once admin task queue backed by the active application database (D1 during the temporary dual mode).
 import { handleMovieDetails } from "./research.js";
 import { bulkRemoveListRows } from "./users.js";
 import { enrichClassic } from "./enrich.js";
@@ -6,6 +6,12 @@ import { getProfileRow, putProfileRow, putFieldRows } from "./db.js";
 import SETTINGS from "./settings.js";
 
 const now = () => Math.floor(Date.now() / 1000);
+function getGlobalArchiveDB(env) {
+  const dualMode = String(env?.DB_ARCHITECTURE_MODE || "dual").toLowerCase() === "dual";
+  const db = dualMode ? env?.TURSO_DB : (env?.TURSO_DB || env?.DB);
+  if (!db) throw new Error("Global film arşivi için salt okunur Turso bağlantısı kullanılamıyor.");
+  return db;
+}
 
 function csvValuePresent(value) {
   return value !== undefined && value !== null && value !== "" && !(Array.isArray(value) && value.length === 0);
@@ -20,7 +26,8 @@ export function csvImportedProfileFields(data) {
   return out;
 }
 async function applyGlobalCsvFieldsToProfile(env, tmdbId) {
-  const row = await env.DB.prepare(`SELECT data_json FROM global_movies WHERE tmdb_id=? ORDER BY updated_at DESC LIMIT 1`).bind(Number(tmdbId)).first();
+  const archiveDB = getGlobalArchiveDB(env);
+  const row = await archiveDB.prepare(`SELECT data_json FROM global_movies WHERE tmdb_id=? ORDER BY updated_at DESC LIMIT 1`).bind(Number(tmdbId)).first();
   if (!row) return { applied: [], skipped: 0 };
   let data = {};
   try { data = JSON.parse(row.data_json || "{}"); } catch {}
@@ -40,6 +47,64 @@ async function applyGlobalCsvFieldsToProfile(env, tmdbId) {
     await putFieldRows(env, String(tmdbId), applied, Object.fromEntries(applied.map(field => [field, "csv"])));
   }
   return { applied, skipped: Object.keys(incoming).length - applied.length };
+}
+
+
+async function seedGlobalArchiveTaskPage(env, task, payload) {
+  const archiveDB = getGlobalArchiveDB(env);
+  const cursor = String(payload.cursor || "");
+  const page = await archiveDB.prepare(`
+    SELECT CAST(tmdb_id AS TEXT) AS movie_id
+    FROM global_movies
+    WHERE tmdb_id IS NOT NULL AND CAST(tmdb_id AS TEXT) > ?
+    GROUP BY CAST(tmdb_id AS TEXT)
+    ORDER BY CAST(tmdb_id AS TEXT)
+    LIMIT 500
+  `).bind(cursor).all();
+  const rows = page.results || [];
+  const ids = [...new Set(rows.map(row => String(row.movie_id || "")).filter(Boolean))];
+  const existing = new Set();
+  for (let offset = 0; offset < ids.length; offset += 400) {
+    const part = ids.slice(offset, offset + 400);
+    if (!part.length) continue;
+    const placeholders = part.map(() => "?").join(",");
+    const found = await env.DB.prepare(
+      `SELECT CAST(movie_id AS TEXT) AS movie_id FROM movie_profiles WHERE CAST(movie_id AS TEXT) IN (${placeholders})`
+    ).bind(...part).all();
+    for (const row of found.results || []) existing.add(String(row.movie_id));
+  }
+  const missing = ids.filter(id => !existing.has(id));
+  const ts = now();
+  let insertedMovieItems = 0;
+  for (let offset = 0; offset < missing.length; offset += 50) {
+    const part = missing.slice(offset, offset + 50);
+    const results = await env.DB.batch(part.map(movieId => env.DB.prepare(`
+      INSERT OR IGNORE INTO admin_task_items
+        (id, task_id, item_key, payload_json, status, attempts, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
+    `).bind(crypto.randomUUID(), task.id, `global:${movieId}`, JSON.stringify({ movieId }), ts, ts)));
+    insertedMovieItems += (results || []).reduce((sum, result) => sum + Number(result?.meta?.changes || 0), 0);
+  }
+  const hasMore = rows.length === 500;
+  const nextCursor = rows.length ? String(rows[rows.length - 1].movie_id) : cursor;
+  let insertedNextSeed = 0;
+  if (hasMore) {
+    const result = await env.DB.prepare(`
+      INSERT OR IGNORE INTO admin_task_items
+        (id, task_id, item_key, payload_json, status, attempts, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
+    `).bind(
+      crypto.randomUUID(), task.id, `__global_seed__:${nextCursor}`,
+      JSON.stringify({ seedGlobalArchive: true, cursor: nextCursor }), ts, ts
+    ).run();
+    insertedNextSeed = Number(result?.meta?.changes || 0);
+  }
+  // Recompute from durable queue rows rather than incrementing: if an invocation
+  // dies after inserting rows but before updating the summary, a retry stays exact.
+  await env.DB.prepare(`UPDATE admin_tasks
+    SET total=(SELECT COUNT(*) FROM admin_task_items WHERE task_id=?), updated_at=?
+    WHERE id=?`).bind(task.id, ts, task.id).run();
+  return { scanned: rows.length, queued: insertedMovieItems, hasMore, nextSeedQueued: insertedNextSeed > 0 };
 }
 
 async function taskPermissionStillValid(env, task) {
@@ -206,16 +271,23 @@ async function processOne(env, onlyTaskId = null, accountNo = null) {
       task.task_type === "create_cards" ||
       task.task_type === "refresh_csv_cards"
     ) {
-      if (!movieId) throw new Error("Görev öğesinde movieId bulunamadı.");
-      await handleMovieDetails(
+      if (payload.seedGlobalArchive === true) {
+        await seedGlobalArchiveTaskPage(env, task, payload);
+      } else {
+        if (!movieId) throw new Error("Görev öğesinde movieId bulunamadı.");
+        await handleMovieDetails(
         env,
         { movie: { id: Number(movieId) || movieId }, forceAll: true },
         null
       );
-      if (task.task_type === "create_cards") {
-        await applyGlobalCsvFieldsToProfile(env, movieId);
+        if (task.task_type === "create_cards") {
+          await applyGlobalCsvFieldsToProfile(env, movieId);
+        }
       }
     } else if (task.task_type === "remove_external_import" || task.task_type === "delete_external_import") {
+      if (String(env.DB_ARCHITECTURE_MODE || "dual").toLowerCase() === "dual") {
+        throw new Error("Turso global film arşivi geçici çift veritabanı modunda salt okunur; harici arşiv silme görevi engellendi.");
+      }
       if (payload.finalize) {
         await env.DB.prepare(
           "DELETE FROM import_jobs WHERE source_dataset = ?"
@@ -314,7 +386,7 @@ export async function cleanupMDBListSourceSnapshots(env) {
 }
 
 export async function processAdminTaskQueue(env, maxItems = 1, onlyTaskId = null) {
-  if (!env?.DB) throw new Error("Turso DB bağlantısı gerekli.");
+  if (!env?.DB) throw new Error("D1 uygulama veritabanı bağlantısı gerekli.");
   const limit = Math.max(1, Math.min(5, Number(maxItems) || 1));
   let processed = 0;
   for (let i = 0; i < limit; i++) {

@@ -4,7 +4,7 @@ import SETTINGS from "./settings.js";
 import { FIELD_DEFS, SCHEMA_VERSION, TAXONOMY_VERSION } from "./fields.config.js";
 
 export const VERDICT_TTL = SETTINGS.cache.verdictTtlSeconds;
-export const deadKeysCache = { ts: 0, gemini: new Map(), groq: new Set() };
+export const deadKeysCache = { ts: 0, gemini: new Map(), groq: new Set(), cloudflare: new Map() };
 
 export const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS", "Access-Control-Allow-Headers": "Content-Type,Authorization" };
 export function response(data, status = 200) { return new Response(JSON.stringify(data), { status, headers: { ...CORS, "Content-Type": "application/json; charset=utf-8" } }); }
@@ -1053,6 +1053,7 @@ export async function loadDeadKeys(env) {
 
     const gemini = new Map();
     const groq = new Set();
+    const cloudflare = new Map();
 
     for (const row of results || []) {
       if (row.provider === "gemini") {
@@ -1062,12 +1063,16 @@ export async function loadDeadKeys(env) {
         gemini.get(row.model).add(row.key_index);
       } else if (row.provider === "groq") {
         groq.add(row.key_index);
+      } else if (row.provider === "cloudflare") {
+        if (!cloudflare.has(row.model)) cloudflare.set(row.model, new Set());
+        cloudflare.get(row.model).add(row.key_index);
       }
     }
 
     deadKeysCache.ts = now;
     deadKeysCache.gemini = gemini;
     deadKeysCache.groq = groq;
+    deadKeysCache.cloudflare = cloudflare;
 
     return deadKeysCache;
   } catch (error) {
@@ -1081,6 +1086,12 @@ export function isKeyDeadForModel(dead, model, index) {
   const forAll = dead.gemini.get("") || new Set();
 
   return forModel.has(index) || forAll.has(index);
+}
+export function isProviderModelDead(dead, provider, model, index) {
+  if (provider === "gemini") return isKeyDeadForModel(dead, model, index);
+  if (provider === "groq") return dead.groq?.has(index) || false;
+  if (provider === "cloudflare") return (dead.cloudflare?.get(model) || new Set()).has(index) || (dead.cloudflare?.get("") || new Set()).has(index);
+  return false;
 }
 
 export async function markDeadKey(env, provider, keyIndex, untilTs, reason, model) {

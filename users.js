@@ -8,6 +8,10 @@ const CORS = { "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS", "A
 function jsonRes(data, status = 200) { return new Response(JSON.stringify(data), { status, headers: { ...CORS, "Content-Type": "application/json; charset=utf-8" } }); }
 function jsonErr(msg, status = 500) { return jsonRes({ error: String(msg) }, status); }
 function safeJSON(t, fb = null) { try { return JSON.parse(t); } catch { return fb; } }
+async function sha256Text(value) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(value)));
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+}
 
 const RATING_STATS_CACHE_TTL_MS = SETTINGS.cache.userRatingStats.ttlMs;
 const ratingStatsCache = new Map();
@@ -302,7 +306,7 @@ async function importCsv(env, userId, listType, items, atomicTail = null) {
     const preservedRating = priorRows.find(r => r.user_rating != null)?.user_rating ?? null;
 
     // Aynı film başka bir listede ise oradan kaldır; puan ve kişisel alanlar
-    // yeni hedef kaydında korunur. Bu iki SQL aynı Turso batch işlemi içindedir.
+    // yeni hedef kaydında korunur. Bu iki SQL aynı uygulama veritabanı batch işlemi içindedir.
     const movieId = imdb ? `imdb:${imdb}` : `tmdb:${tmdb}`;
     const conflictingRows = priorRows.filter(r =>
       String(r.list_type) !== listType || String(r.movie_id) !== movieId
@@ -460,9 +464,16 @@ async function importCsvSessionChunk(env, userId, body) {
   const session = await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=? AND owner_type='user' AND owner_id=?")
     .bind(sessionId, userId).first();
   if (!session) throw Object.assign(new Error("Aktarım kaydı bulunamadı"), { status: 404 });
-  const prior = await env.DB.prepare("SELECT result_json FROM csv_import_session_chunks WHERE session_id=? AND chunk_index=?")
-    .bind(sessionId, chunkIndex).first();
-  if (prior) return { ...safeJSON(prior.result_json, {}), duplicate: true, session: await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=?").bind(sessionId).first() };
+  const chunkHash = await sha256Text(JSON.stringify({ startRow, chunkIndex, rows }));
+  const loadPriorChunk = async () => env.DB.prepare("SELECT result_json FROM csv_import_session_chunks WHERE session_id=? AND (chunk_index=? OR start_row=?) ORDER BY CASE WHEN chunk_index=? THEN 0 ELSE 1 END LIMIT 1")
+    .bind(sessionId, chunkIndex, startRow, chunkIndex).first();
+  const prior = await loadPriorChunk();
+  const returnDuplicate = async recordedRow => {
+    const recorded = safeJSON(recordedRow?.result_json, {});
+    if (recorded.chunkHash !== chunkHash) throw Object.assign(new Error("Aynı CSV oturumunda aynı satır aralığı farklı içerikle yeniden gönderildi."), { status: 409 });
+    return { ...recorded, duplicate: true, session: await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=?").bind(sessionId).first() };
+  };
+  if (prior) return returnDuplicate(prior);
   if (session.status !== "running") throw Object.assign(new Error(`Aktarım durumu ${session.status}; önce devam ettirin.`), { status: 409 });
   if (startRow !== Number(session.next_row)) throw Object.assign(new Error(`Sıra uyuşmazlığı: beklenen ${session.next_row}, gelen ${startRow}`), { status: 409 });
   if (startRow + rows.length > Number(session.total_rows)) throw Object.assign(new Error("Parça toplam satır sayısını aşıyor"), { status: 400 });
@@ -481,13 +492,21 @@ async function importCsvSessionChunk(env, userId, body) {
   }));
   const now = Math.floor(Date.now() / 1000);
   const endRow = startRow + rows.length;
-  const result = await importCsv(env, userId, session.list_type, normalized, counts => [
-    env.DB.prepare(`INSERT INTO csv_import_session_chunks (session_id, chunk_index, start_row, end_row, result_json, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)`)
-      .bind(sessionId, chunkIndex, startRow, endRow, JSON.stringify(counts), now),
-    env.DB.prepare(`UPDATE csv_import_sessions SET next_row=?, added_rows=added_rows+?, skipped_rows=skipped_rows+?, conflict_rows=conflict_rows+?, rated_rows=rated_rows+?, status=?, updated_at=?, finished_at=? WHERE id=? AND status='running'`)
-      .bind(endRow, counts.added, counts.skipped, counts.conflicts, counts.withRating, endRow >= Number(session.total_rows) ? "completed" : "running", now, endRow >= Number(session.total_rows) ? now : null, sessionId)
-  ]);
+  let result;
+  try {
+    result = await importCsv(env, userId, session.list_type, normalized, counts => [
+      env.DB.prepare(`INSERT INTO csv_import_session_chunks (session_id, chunk_index, start_row, end_row, result_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)`)
+        .bind(sessionId, chunkIndex, startRow, endRow, JSON.stringify({ ...counts, chunkHash }), now),
+      env.DB.prepare(`UPDATE csv_import_sessions SET next_row=?, added_rows=added_rows+?, skipped_rows=skipped_rows+?, conflict_rows=conflict_rows+?, rated_rows=rated_rows+?, status=?, updated_at=?, finished_at=? WHERE id=? AND status='running' AND next_row=?`)
+        .bind(endRow, counts.added, counts.skipped, counts.conflicts, counts.withRating, endRow >= Number(session.total_rows) ? "completed" : "running", now, endRow >= Number(session.total_rows) ? now : null, sessionId, startRow)
+    ]);
+  } catch (error) {
+    const raced = await loadPriorChunk().catch(() => null);
+    if (raced) return returnDuplicate(raced);
+    if (/csv import chunk out of sequence/i.test(String(error?.message || error))) throw Object.assign(new Error("CSV parçası başka bir istek tarafından işlendi; son kayıtlı parçadan devam edin."), { status: 409 });
+    throw error;
+  }
   const updated = await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=?").bind(sessionId).first();
   return { ok: true, ...result, nextRow: updated.next_row, totalRows: updated.total_rows, status: updated.status, session: updated };
 }
@@ -1356,13 +1375,16 @@ export async function handleUser(request, env, ctx) {
       if (query) { clauses.push("(title_original LIKE ? COLLATE NOCASE OR title_tr LIKE ? COLLATE NOCASE OR imdb_id = ? OR imdb_id LIKE ?)"); params.push(`${query}%`, `${query}%`, query, `${query}%`); }
       const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
       const sql = `SELECT movie_id, imdb_id, tmdb_id, title_original, title_tr, year, runtime, imdb_rating, imdb_votes, genres, directors, data_json FROM global_movies ${where} ORDER BY imdb_votes DESC, imdb_rating DESC LIMIT ?`;
-      let { results } = await env.DB.prepare(sql).bind(...params, limit).all();
+      const dualMode = String(env.DB_ARCHITECTURE_MODE || "dual").toLowerCase() === "dual";
+      const archiveDB = dualMode ? env.TURSO_DB : (env.TURSO_DB || env.DB);
+      if (!archiveDB) return jsonErr("Global katalog için salt okunur Turso bağlantısı kullanılamıyor.", 503);
+      let { results } = await archiveDB.prepare(sql).bind(...params, limit).all();
       // Başlığın ortasından arama yapılırsa prefix indeksinden sonuç çıkmayabilir;
       // yalnızca bu durumda daha pahalı contains aramasına geri dön.
       if (query && !(results || []).length) {
         const containsParams = [...params];
         containsParams.splice(-4, 4, `%${query}%`, `%${query}%`, query, `%${query}%`);
-        ({ results } = await env.DB.prepare(sql).bind(...containsParams, limit).all());
+        ({ results } = await archiveDB.prepare(sql).bind(...containsParams, limit).all());
       }
       const movies = (results || []).map(r => {
         const d = safeJSON(r.data_json, {}) || {};

@@ -47,13 +47,13 @@ function markKeyDead(provider, index, durationMs) {
   keyRot[provider].deadUntil[index] = Date.now() + Math.max(1000, Number(durationMs) || 1000);
 }
 
-// Atomik rezervasyon: aynı Turso veritabanını kullanan ayrı Vercel örnekleri
+// Atomik rezervasyon: D1 uygulama veritabanını kullanan ayrı Vercel örnekleri
 // aynı sağlayıcı anahtarının dakika/gün sayaçlarını ve cooldown durumunu paylaşır.
 const providerKeyStateCfg = SETTINGS.sources.providerKeyState;
 async function reserveSharedProviderKey(env, provider, index) {
   if (!providerKeyStateCfg?.enabled) return true;
   if (!env?.DB) {
-    if (providerKeyStateCfg.requireSharedDatabase) throw new Error(`${provider.toUpperCase()}: ortak anahtar kotası için Turso bağlantısı gerekli.`);
+    if (providerKeyStateCfg.requireSharedDatabase) throw new Error(`${provider.toUpperCase()}: ortak anahtar kotası için uygulama veritabanı bağlantısı gerekli.`);
     return true;
   }
   const nowSec = Math.floor(Date.now() / 1000);
@@ -130,7 +130,7 @@ export function getKeyHealth() {
 
 export async function getSharedKeyHealth(env) {
   const local = getKeyHealth();
-  if (!env?.DB || !providerKeyStateCfg?.enabled) return { ...local, shared: { enabled: false, reason: "Turso ortak durum bağlantısı yok." } };
+  if (!env?.DB || !providerKeyStateCfg?.enabled) return { ...local, shared: { enabled: false, reason: "Uygulama veritabanı ortak durum bağlantısı yok." } };
   try {
     const providers = {};
     for (const provider of ["tmdb", "omdb"]) {
@@ -1338,12 +1338,12 @@ async function loadStoredVisualSamples(env, movieId) {
       thumbnailPath: `/image/thumbnail?src=${encodeURIComponent(r.url)}`, sample_order: i + 1 }));
   } catch (e) {
     console.error("visual samples read failed:", e.message);
-    throw new Error(`Seçilmiş görsel listesi Turso'dan okunamadı: ${e.message}`);
+    throw new Error(`Seçilmiş görsel listesi uygulama veritabanından okunamadı: ${e.message}`);
   }
 }
 
 async function saveVisualSamples(env, movieId, images) {
-  if (!env.DB) throw new Error("Test Turso bağlantısı yok; görsel örnekleri kaydedilmedi.");
+  if (!env.DB) throw new Error("Uygulama veritabanı bağlantısı yok; görsel örnekleri kaydedilmedi.");
   if (!movieId || !images.length) return;
   const now = Math.floor(Date.now() / 1000);
   const statements = [env.DB.prepare("DELETE FROM visual_samples WHERE movie_id = ? AND source_type = 'still_frame'").bind(String(movieId))];

@@ -109,6 +109,40 @@ const SETTINGS = {
       // Gemini akış yanıtı için zaman aşımı süresidir (milisaniye).
       streamTimeoutMs: 25000,
     },
+    // Cloudflare Workers AI ikinci sağlayıcıdır; Gemini sonrasında, Groq'tan önce denenir.
+    cloudflare: {
+      modelChain: [
+        "@cf/meta/llama-3.1-8b-instruct-fast",
+        "@cf/google/gemma-4-26b-a4b-it",
+        "@cf/qwen/qwen3.8-27b",
+        "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        "@cf/openai/gpt-oss-120b"
+      ],
+      defaultModel: "@cf/meta/llama-3.1-8b-instruct-fast",
+      embeddingModel: "@cf/baai/bge-m3",
+      baseUrl: "https://api.cloudflare.com/client/v4/accounts",
+      dailyNeuronLimit: 10000,
+      // Daha düşük öncelikli görevler üst öncelikli işler için kota bırakır.
+      priorityCeilings: { critical: 10000, high: 8000, normal: 6000, low: 4000 },
+      reservationSafetyFactor: 1.25,
+      timeoutMs: 25000,
+      gatewayLogPayload: false,
+      neuronsPerMillionTokens: {
+        "@cf/meta/llama-3.1-8b-instruct-fast": { input: 4119, output: 34868 },
+        "@cf/google/gemma-4-26b-a4b-it": { input: 9091, output: 27273 },
+        "@cf/qwen/qwen3.8-27b": { input: 40909, output: 290909 },
+        "@cf/meta/llama-3.3-70b-instruct-fp8-fast": { input: 26668, output: 204805 },
+        "@cf/openai/gpt-oss-120b": { input: 31818, output: 68182 },
+        "@cf/baai/bge-m3": { input: 1075, output: 0 },
+        "@cf/moondream/moondream3.1-9B-A2B": { input: 27273, output: 90909 },
+        "@cf/meta/llama-3.2-11b-vision-instruct": { input: 4410, output: 61493 }
+      },
+      visionModelChain: [
+        "@cf/meta/llama-3.2-11b-vision-instruct",
+        "@cf/google/gemma-4-26b-a4b-it",
+        "@cf/qwen/qwen3.8-27b"
+      ]
+    },
     // Bu ayar, groq değerini belirler. Değeri değiştirirken ilgili frontend/backend kodunun aynı anahtarı nasıl kullandığını ve kabul ettiği biçimi kontrol edin.
     groq: {
       // Sağlayıcıda sırayla denenebilecek model kimlikleridir; erişilebilir ve API tarafından desteklenen modeller kullanılmalıdır.
@@ -117,6 +151,10 @@ const SETTINGS = {
       defaultModel: "openai/gpt-oss-120b",
       // Groq tarafında dakikadaki token kullanımı için ayrılan yaklaşık bütçedir; hesabın gerçek kota sınırlarını aşmayın.
       tpmBudget: 7000,
+      // Groq ücretsiz katmanında model başına paylaşılan istek limitleri (anahtar başına değildir).
+      requestsPerMinutePerModel: 10,
+      requestsPerDayPerModel: 100,
+      requestLimitsEffectiveAt: "2026-12-14T00:00:00Z",
       // Bu karakter sayısının altındaki istemlerin kısa istem olarak değerlendirilmesi için kullanılan eşiktir.
       shortPromptThresholdChars: 2500,
     },
@@ -124,6 +162,8 @@ const SETTINGS = {
     deadlineMs: 60000,
     // Toplam LLM zaman/token bütçesinin Gemini tarafına ayrılan oranıdır; 0–1 aralığında olmalıdır.
     geminiBudgetRatio: 0.6,
+    // Gemini dışındaki sağlayıcılara ayrılan süre bütçesinin Workers AI payıdır; Groq kalan süreyi kullanır.
+    cloudflareBudgetRatio: 0.25,
     // Dakikalık istek limiti ön kontrol bilgisinin bellekte tutulacağı süredir (milisaniye).
     rpmSoftCheckCacheTtlMs: 5000,
     // Başarısız sağlayıcı isteklerinin yeniden denenme politikasını tanımlar.
@@ -256,7 +296,7 @@ const SETTINGS = {
     fieldsTtlDays: 30,
   },
 
-  // Ekşi Sözlük seçilmiş Türkçe film entry'leri. İstekler sıralı yapılır ve Turso'da önbelleğe alınır.
+  // Ekşi Sözlük seçilmiş Türkçe film entry'leri. İstekler sıralı yapılır ve uygulama veritabanında önbelleğe alınır.
   eksi: {
     enabled: true,
     // Başlıkta bu orana göre yorum hedefi hesaplanır; min/max sınırları uygulanır.
@@ -373,7 +413,7 @@ const SETTINGS = {
       // Tavily yetkilendirme hatası veren anahtarın tekrar denenmeden önce bekletileceği süredir.
       tavilyUnauthorized: 3600000,
     },
-    // TMDB ve OMDb anahtarlarının kota/kullanım durumları tüm Vercel örnekleri arasında Turso'da paylaşılır.
+    // TMDB ve OMDb anahtarlarının kota/kullanım durumları tüm Vercel örnekleri arasında uygulama veritabanında paylaşılır.
     providerKeyState: {
       enabled: true,
       requireSharedDatabase: true,
@@ -548,7 +588,6 @@ const SETTINGS = {
     admin: {
       maxChunkRows: 10000,
       maxChunkBytes: 3500000,
-      maxTotalRows: Number.MAX_SAFE_INTEGER,
       fields: [
         { key: "imdb_id", required: false, headers: ["Const", "imdb_id", "IMDb ID"], type: "text", description: "IMDb kimliği" },
         { key: "tmdb_id", required: false, headers: ["TMDB ID", "tmdb_id", "Tmdb Id"], type: "integer", description: "TMDB kimliği" },
@@ -586,6 +625,8 @@ const SETTINGS = {
       remote: {
         maxFileBytes: 2147483648,
         maxRangeBytes: 4194304,
+        maxRowsPerBatch: 200, // Uzak CSV Range parçası içindeki güvenli DB yazma grubu; hız ölçümünden sonra artırılabilir.
+        leaseSeconds: 90, // Aynı Vercel isteğinin uzak CSV işini eşzamanlı işlemesini önleyen kilit süresi.
         requestTimeoutMs: 20000,
         maxRedirects: 4,
         requireVersionValidator: true,

@@ -1,5 +1,5 @@
 // Ekşi Sözlük review source. Uses the public HTML pages and the site's own
-// nice ordering; requests are sequential, cached in Turso and never bypass
+// nice ordering; requests are sequential, cached in the active application database and never bypass
 // access controls or rate limits.
 import SETTINGS from "./settings.js";
 

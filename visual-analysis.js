@@ -1,6 +1,7 @@
 import SETTINGS from "./settings.js";
 // Test-only multimodal film-still analysis. Keeps visual evidence separate from text LLM fields.
 import { putVisualProfile } from "./db.js";
+import { callCloudflareVision } from "./llm.js";
 
 const MAX_SAMPLES = SETTINGS.visualAnalysis.maxSamples;
 const MAX_IMAGE_BYTES = SETTINGS.visualAnalysis.maxImageBytes;
@@ -61,7 +62,7 @@ async function callGeminiMethod(model,key,method,parts,signal) {
   if(!text.trim())throw new Error("StreamGenerateContent metin üretmedi");return {text,data:meta};
 }
 async function callGemini(env,parts,signal) {
-  const keys=[env.GEMINI_API_KEY_1,env.GEMINI_API_KEY_2,env.GEMINI_API_KEY_3,env.GEMINI_API_KEY].filter(Boolean);
+  const keys=[env.GEMINI_API_KEY_1,env.GEMINI_API_KEY_2,env.GEMINI_API_KEY_3,env.GEMINI_API_KEY_4,env.GEMINI_API_KEY].filter(Boolean);
   if(!keys.length)throw new Error("Gemini görsel analiz anahtarı tanımlı değil.");
   const preferred=String(env.GEMINI_VISUAL_MODEL||env.GEMINI_MODEL||"").trim();
   const models=[...new Set([preferred,...GEMINI_MODELS].filter(Boolean))]; const errors=[];
@@ -78,6 +79,22 @@ async function callGemini(env,parts,signal) {
   }
   throw new Error(`Gemini görsel yöntem/model zinciri başarısız: ${errors.slice(-8).join(" | ")}`);
 }
+async function callCloudflare(env, used, images, signal) {
+  const content = [{ type: "text", text: PROMPT }];
+  used.forEach((sample, index) => {
+    content.push({ type: "text", text: `KARE ${index + 1}; source_id=${String(sample.source_id || sample.id)}; source=${String(sample.source_name || "unknown")}` });
+    content.push({ type: "image_url", image_url: { url: `data:${images[index].mimeType};base64,${toBase64(images[index].bytes)}` } });
+  });
+  const result = await callCloudflareVision(
+    env,
+    [{ role: "user", content }],
+    PROMPT + ` Görsel sayısı: ${images.length}.`,
+    SETTINGS.visualAnalysis.geminiMaxOutputTokens,
+    signal
+  );
+  return { analysis: parseJson(result.text), provider: "cloudflare", model: result.model, method: result.method, keySlot: 1, usage: result.usage || null };
+}
+
 async function callGroq(env,used,images,signal) {
   const keys=[env.GROQ_API_KEY_1,env.GROQ_API_KEY_2,env.GROQ_API_KEY_3].filter(Boolean);
   if(!keys.length)throw new Error("Groq görsel analiz anahtarı tanımlı değil.");
@@ -112,15 +129,16 @@ function normalizeAnalysis(a,used) {
   return {summary:String(a.summary||""),validSampleCount:Number(a.valid_sample_count)||valid.length,coverage:Math.max(0,Math.min(1,Number(a.coverage)||valid.length/Math.max(1,used.length))),dayRatio:n(a.day_ratio),nightRatio:n(a.night_ratio),twilightRatio:n(a.twilight_ratio),indoorRatio:n(a.indoor_ratio),outdoorRatio:n(a.outdoor_ratio),colorRatio:n(a.color_ratio),blackWhiteRatio:n(a.black_white_ratio),colorStyle:(Array.isArray(a.color_style)?a.color_style:[]).filter(x=>colorAllowed.has(x)),technicalStyle:tags,cameraAngles:a.camera_angles||[],framing:a.framing||[],composition:a.composition||[],perspective:a.perspective||[],depthOfField:a.depth_of_field||[],lighting:a.lighting||[],colorPalette:a.color_palette||[],visualStyle:a.visual_style||"",confidence:conf,perImage:valid};
 }
 export async function analyzeVisualMovie(env,movieId,signal) {
-  if(!env.DB)throw new Error("Test Turso bağlantısı bulunamadı.");
+  if(!env.DB)throw new Error("uygulama veritabanı bağlantısı bulunamadı.");
   const {results}=await env.DB.prepare(`SELECT id,source_url,source_id,source_name,license,attribution FROM visual_samples WHERE movie_id=? ORDER BY id ASC LIMIT ?`).bind(String(movieId),MAX_SAMPLES).all();
   const samples=results||[];if(!samples.length)throw Object.assign(new Error("Önce /images üzerinden analiz edilecek görsel listesi oluşturulmalı."),{status:404});
   const used=[],images=[];let total=0;
   for(const s of samples){try{const im=await fetchImage(s,signal);if(total+im.bytes.length>MAX_TOTAL_BYTES)break;total+=im.bytes.length;used.push(s);images.push(im);}catch(e){console.warn("[visual-analysis] sample skipped",s.id,e.message);}}
   if(!used.length)throw new Error("Analiz için erişilebilir, uygun formatta sahne görseli bulunamadı.");
   const parts=makePromptParts(used,images);let result,lastError;
-  try{result=await callGemini(env,parts,signal);}catch(e){lastError=e;console.warn("[visual-analysis] Gemini zinciri tükendi; Groq vision yedeği deneniyor:",e.message);}
-  if(!result){try{result=await callGroq(env,used,images,signal);}catch(e){throw new Error(`Gemini ve Groq görsel analizleri başarısız. Gemini: ${lastError?.message||"yok"}. Groq: ${e.message}`);}}
+  try{result=await callGemini(env,parts,signal);}catch(e){lastError=e;console.warn("[visual-analysis] Gemini zinciri tükendi; Cloudflare Workers AI deneniyor:",e.message);}
+  if(!result){try{result=await callCloudflare(env,used,images,signal);}catch(e){lastError=new Error(`${lastError?.message||"Gemini yok"}. Cloudflare: ${e.message}`);console.warn("[visual-analysis] Cloudflare zinciri tükendi; Groq son yedek olarak deneniyor:",e.message);}}
+  if(!result){try{result=await callGroq(env,used,images,signal);}catch(e){throw new Error(`Gemini, Cloudflare ve Groq görsel analizleri başarısız. ${lastError?.message||"Önceki sağlayıcılar yanıt vermedi."}. Groq: ${e.message}`);}}
   const a=normalizeAnalysis(result.analysis,used);const now=Math.floor(Date.now()/1000);const common={confidence:a.confidence,sampleCount:a.validSampleCount,sourceType:"still_frame",modelName:`${result.provider}/${result.model}`,modelVersion:`${result.method}`,analyzedAt:now};
   const fields={
     cinematography:{value:{summary:a.summary,visualStyle:a.visualStyle,cameraAngles:a.cameraAngles,framing:a.framing,composition:a.composition,perspective:a.perspective,depthOfField:a.depthOfField,lighting:a.lighting,colorPalette:a.colorPalette,perImage:a.perImage},...common},

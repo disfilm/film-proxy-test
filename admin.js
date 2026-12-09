@@ -11,6 +11,12 @@ const CORS = { "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS", "A
 function jsonRes(data, status = 200) { return new Response(JSON.stringify(data), { status, headers: { ...CORS, "Content-Type": "application/json; charset=utf-8" } }); }
 function jsonErr(msg, status = 500) { return jsonRes({ error: String(msg) }, status); }
 function safeJSON(t, fb = null) { try { return JSON.parse(t); } catch { return fb; } }
+function getGlobalArchiveDB(env) {
+  const dualMode = String(env?.DB_ARCHITECTURE_MODE || "dual").toLowerCase() === "dual";
+  const db = dualMode ? env?.TURSO_DB : (env?.TURSO_DB || env?.DB);
+  if (!db) throw new Error("Global film arşivi için salt okunur Turso bağlantısı kullanılamıyor.");
+  return db;
+}
 function stableJSON(value) {
   if (Array.isArray(value)) return `[${value.map(stableJSON).join(",")}]`;
   if (value && typeof value === "object") return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stableJSON(value[key])}`).join(",")}}`;
@@ -219,10 +225,18 @@ export function normalizeAdminCsvRow(input) {
     if (converted.present) {
       normalized[field.key] = converted.value;
       if (sourceHeader) cleanRaw[sourceHeader] = raw[sourceHeader];
-    } else if (field.invalidPolicy === "clear") {
-      normalized[field.key] = null;
     } else {
-      csvErrors.push({ field: field.key, header: sourceHeader || field.key, reason: "invalid_value" });
+      const action = field.invalidPolicy === "clear" ? "cleared" : "preserved_existing";
+      if (action === "cleared") normalized[field.key] = null;
+      const safeValue = String(value ?? "").replace(/[\r\n\t]+/g, " ").slice(0, 120);
+      csvErrors.push({
+        field: field.key,
+        header: sourceHeader || field.key,
+        reason: "invalid_value",
+        expectedType: field.converter || field.type || "text",
+        safeValue,
+        action
+      });
     }
   }
   return { ...normalized, _raw_csv: cleanRaw, _csv_errors: csvErrors };
@@ -238,11 +252,16 @@ export function getAdminCsvHeaderReview(headers = []) {
 }
 
 async function _upsertGlobalRows(env, rows, dataset, revision, atomicTail = null) {
+  if (String(env.DB_ARCHITECTURE_MODE || "dual").toLowerCase() === "dual") {
+    throw new Error("Global film arşivi geçici çift veritabanı modunda salt okunur. Turso yazma kotası açılana kadar CSV arşiv aktarımı duraklatıldı.");
+  }
   const now = Math.floor(Date.now() / 1000);
   const stmts = [];
   let skipped = 0;
   let invalidFields = 0;
-  for (const row of rows) {
+  const fieldErrors = [];
+  for (let rowOffset = 0; rowOffset < rows.length; rowOffset++) {
+    const row = rows[rowOffset];
     const imdb = _cleanImdb(row.imdb_id || row.Const || row.imdbId);
     const tmdb = parseInt(row.tmdb_id || row.tmdbId);
     const movieId = _globalMovieId(row);
@@ -256,7 +275,12 @@ async function _upsertGlobalRows(env, rows, dataset, revision, atomicTail = null
     const genres = Array.isArray(row.genres) ? row.genres.join(", ") : String(row.genres || "");
     const directors = Array.isArray(row.directors) ? row.directors.join(", ") : String(row.directors || "");
     const normalizedRow = normalizeAdminCsvRow(row);
-    invalidFields += normalizedRow._csv_errors?.length || 0;
+    const rowErrors = normalizedRow._csv_errors || [];
+    invalidFields += rowErrors.length;
+    for (const error of rowErrors) {
+      if (fieldErrors.length >= 200) break;
+      fieldErrors.push({ ...error, rowOffset });
+    }
     const cleanNormalized = Object.fromEntries(Object.entries(normalizedRow).filter(([key]) => key !== "_csv_errors"));
     const dataJson = JSON.stringify(cleanNormalized);
     const rowHash = _globalRowHash(`${imdb}|${titleOriginal}|${year}|${dataset}|${revision || ""}`);
@@ -282,12 +306,12 @@ async function _upsertGlobalRows(env, rows, dataset, revision, atomicTail = null
     ).bind(movieId, imdb || null, Number.isFinite(tmdb) ? tmdb : null, titleOriginal || null, titleTr || null, year, runtime, imdbRating, imdbVotes, genres || null, directors || null, dataset, revision || null, rowHash, dataJson, now, now));
   }
   if (atomicTail) {
-    const tail = typeof atomicTail === "function" ? atomicTail({ inserted: stmts.length, updated: 0, skipped, invalidFields }) : atomicTail;
+    const tail = typeof atomicTail === "function" ? atomicTail({ inserted: stmts.length, updated: 0, skipped, invalidFields, fieldErrors }) : atomicTail;
     await env.DB.batch([...stmts, ...tail]);
   } else {
     for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
   }
-  return { inserted: stmts.length, updated: 0, skipped, invalidFields };
+  return { inserted: stmts.length, updated: 0, skipped, invalidFields, fieldErrors };
 }
 
 export { _upsertGlobalRows };
@@ -315,18 +339,82 @@ function remoteCsvRows(records, headers) {
 
 async function upsertRemoteImportBatch(env, session, rows, dataset, revision, chunkIndex, batchIndex) {
   const startRow = Number(session.next_row || 0);
+  const chunkHash = createHash("sha256").update(stableJSON({ chunkIndex, rows })).digest("hex");
+  const loadPrior = async () => env.DB.prepare("SELECT result_json FROM csv_import_session_chunks WHERE session_id=? AND (chunk_index=? OR start_row=?) ORDER BY CASE WHEN chunk_index=? THEN 0 ELSE 1 END LIMIT 1")
+    .bind(session.id, chunkIndex, startRow, chunkIndex).first();
+  const returnDuplicate = async prior => {
+    let recorded = {};
+    try { recorded = JSON.parse(prior?.result_json || "{}"); } catch {}
+    if (recorded.chunkHash && recorded.chunkHash !== chunkHash) {
+      const error = new Error("Aynı CSV parça numarası farklı içerikle yeniden gönderildi; oturum güvenlik için durduruldu.");
+      error.status = 409;
+      throw error;
+    }
+    if (!recorded.chunkHash) {
+      const error = new Error("Önceden kaydedilmiş CSV parçasının özeti doğrulanamadı; otomatik tekrar güvenli değil.");
+      error.status = 409;
+      throw error;
+    }
+    return { session: await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=?").bind(session.id).first(), duplicate: true };
+  };
+  const prior = await loadPrior();
+  if (prior) return returnDuplicate(prior);
   const endRow = startRow + rows.length;
   const nowTs = Math.floor(Date.now() / 1000);
-  const prior = await env.DB.prepare("SELECT result_json FROM csv_import_session_chunks WHERE session_id=? AND chunk_index=?")
-    .bind(session.id, chunkIndex).first();
-  if (prior) return { session: await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=?").bind(session.id).first(), duplicate: true };
-  const result = await _upsertGlobalRows(env, rows, dataset, revision, counts => [
-    env.DB.prepare(`INSERT INTO csv_import_session_chunks (session_id, chunk_index, start_row, end_row, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
-      .bind(session.id, chunkIndex, startRow, endRow, JSON.stringify(counts), nowTs),
-    env.DB.prepare(`UPDATE csv_import_sessions SET next_row=?, inserted_rows=inserted_rows+?, skipped_rows=skipped_rows+?, invalid_fields=invalid_fields+?, error_log=NULL, status='running', updated_at=? WHERE id=? AND status='running'`)
-      .bind(endRow, counts.inserted, counts.skipped, counts.invalidFields, nowTs, session.id)
-  ]);
-  return { ...result, session: await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=?").bind(session.id).first(), duplicate: false };
+  try {
+    const result = await _upsertGlobalRows(env, rows, dataset, revision, counts => [
+      env.DB.prepare(`INSERT INTO csv_import_session_chunks (session_id, chunk_index, start_row, end_row, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
+        .bind(session.id, chunkIndex, startRow, endRow, JSON.stringify({ ...counts, chunkHash, batchIndex }), nowTs),
+      env.DB.prepare(`UPDATE csv_import_sessions SET next_row=?, inserted_rows=inserted_rows+?, skipped_rows=skipped_rows+?, invalid_fields=invalid_fields+?, error_log=NULL, status='running', updated_at=? WHERE id=? AND status='running' AND next_row=?`)
+        .bind(endRow, counts.inserted, counts.skipped, counts.invalidFields, nowTs, session.id, startRow)
+    ]);
+    return { ...result, session: await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=?").bind(session.id).first(), duplicate: false };
+  } catch (error) {
+    const raced = await loadPrior().catch(() => null);
+    if (raced) return returnDuplicate(raced);
+    if (/csv import chunk out of sequence/i.test(String(error?.message || error))) {
+      error.status = 409;
+      error.message = "CSV parçası başka bir istek tarafından işlendi; oturumun son kayıtlı parçasından devam edin.";
+    }
+    throw error;
+  }
+}
+
+async function getMissingGlobalMovieRows(env, targetCount) {
+  const archiveDB = getGlobalArchiveDB(env);
+  const wanted = Math.max(1, Number(targetCount) || 1);
+  const out = [];
+  let offset = 0;
+  const pageSize = 500;
+  while (out.length < wanted && offset < 1000000) {
+    const page = await archiveDB.prepare(`
+      SELECT CAST(tmdb_id AS TEXT) AS movie_id
+      FROM global_movies
+      WHERE tmdb_id IS NOT NULL
+      GROUP BY CAST(tmdb_id AS TEXT)
+      ORDER BY MAX(updated_at) DESC, CAST(tmdb_id AS TEXT)
+      LIMIT ? OFFSET ?
+    `).bind(pageSize, offset).all();
+    const rows = page.results || [];
+    if (!rows.length) break;
+    const ids = [...new Set(rows.map(row => String(row.movie_id)).filter(Boolean))];
+    const existing = new Set();
+    for (let i = 0; i < ids.length; i += 400) {
+      const part = ids.slice(i, i + 400);
+      if (!part.length) continue;
+      const placeholders = part.map(() => "?").join(",");
+      const found = await env.DB.prepare(`SELECT CAST(movie_id AS TEXT) AS movie_id FROM movie_profiles WHERE CAST(movie_id AS TEXT) IN (${placeholders})`).bind(...part).all();
+      for (const row of found.results || []) existing.add(String(row.movie_id));
+    }
+    for (const row of rows) {
+      const id = String(row.movie_id);
+      if (!existing.has(id) && !out.some(item => item.movie_id === id)) out.push({ movie_id: id });
+      if (out.length >= wanted) break;
+    }
+    offset += rows.length;
+    if (rows.length < pageSize) break;
+  }
+  return out;
 }
 
 export async function handleAdmin(request, env, ctx) {
@@ -373,7 +461,8 @@ export async function handleAdmin(request, env, ctx) {
       if (!(await hasExactPermission(env, sess, "external_import_view"))) {
         return jsonErr("Harici veri kümelerini görüntüleme yetkiniz yok.", 403);
       }
-      const { results } = await env.DB.prepare(`
+      const archiveDB = getGlobalArchiveDB(env);
+      const { results } = await archiveDB.prepare(`
         SELECT source_dataset, COUNT(*) AS row_count,
                MAX(updated_at) AS updated_at,
                MAX(source_revision) AS source_revision
@@ -398,14 +487,15 @@ export async function handleAdmin(request, env, ctx) {
         ? Math.min(100, Math.max(10, Math.floor(requestedSize / 10) * 10))
         : 20;
       const offset = (page - 1) * pageSize;
-      const { results } = await env.DB.prepare(`
+      const archiveDB = getGlobalArchiveDB(env);
+      const { results } = await archiveDB.prepare(`
         SELECT movie_id, imdb_id, tmdb_id, title_original, year, source_revision, updated_at
         FROM global_movies
         WHERE source_dataset = ?
         ORDER BY updated_at DESC, movie_id
         LIMIT ? OFFSET ?
       `).bind(dataset, pageSize, offset).all();
-      const count = await env.DB.prepare(
+      const count = await archiveDB.prepare(
         "SELECT COUNT(*) AS total FROM global_movies WHERE source_dataset=?"
       ).bind(dataset).first();
       return jsonRes({
@@ -602,6 +692,9 @@ export async function handleAdmin(request, env, ctx) {
       if (!allowed.includes(taskType)) {
         return jsonErr("Geçersiz taskType", 400);
       }
+      if (["remove_external_import", "delete_external_import"].includes(taskType) && String(env.DB_ARCHITECTURE_MODE || "dual").toLowerCase() === "dual") {
+        return jsonErr("Turso global film arşivi geçici olarak salt okunur; harici arşiv silme işlemleri Turso'ya dönüşe kadar duraklatıldı.", 423);
+      }
 
       const selectedListIds = taskType === "delete_list" && body.movieIds != null
         ? body.movieIds
@@ -786,6 +879,7 @@ export async function handleAdmin(request, env, ctx) {
       const timestamp = Math.floor(Date.now() / 1000);
       let itemPayloads = [];
       let directSeedSpec = null;
+      let globalSeedSpec = null;
 
       if (taskType === "delete_list") {
         let parsed = {};
@@ -883,14 +977,16 @@ export async function handleAdmin(request, env, ctx) {
           const uniqueIds = [...new Set(ids.map(String))];
           const placeholders = uniqueIds.map(() => "?").join(",");
 
-          const result = await env.DB.prepare(`
+          const archiveDB = getGlobalArchiveDB(env);
+          const result = await archiveDB.prepare(`
             SELECT movie_id FROM global_movies
             WHERE source_dataset=? AND movie_id IN (${placeholders})
           `).bind(dataset, ...uniqueIds).all();
 
           rows = result.results || [];
         } else {
-          const result = await env.DB.prepare(
+          const archiveDB = getGlobalArchiveDB(env);
+          const result = await archiveDB.prepare(
             "SELECT movie_id FROM global_movies WHERE source_dataset=? ORDER BY movie_id"
           ).bind(dataset).all();
 
@@ -1058,47 +1154,15 @@ export async function handleAdmin(request, env, ctx) {
 
           rows = result.results || [];
         } else if (taskType === "create_cards" && targetCount === "all") {
-          const countRow = await env.DB.prepare(`
-            SELECT COUNT(*) AS total FROM (
-              SELECT CAST(g.tmdb_id AS TEXT) AS movie_id
-              FROM global_movies g
-              WHERE g.tmdb_id IS NOT NULL
-                AND NOT EXISTS (
-                  SELECT 1 FROM movie_profiles p
-                  WHERE CAST(p.movie_id AS TEXT) = CAST(g.tmdb_id AS TEXT)
-                )
-              GROUP BY CAST(g.tmdb_id AS TEXT)
-            )
-          `).first();
-
-          directSeedSpec = {
-            count: Number(countRow?.total || 0),
-            selectSql: `
-              SELECT CAST(g.tmdb_id AS TEXT) AS movie_id
-              FROM global_movies g
-              WHERE g.tmdb_id IS NOT NULL
-                AND NOT EXISTS (
-                  SELECT 1 FROM movie_profiles p
-                  WHERE CAST(p.movie_id AS TEXT) = CAST(g.tmdb_id AS TEXT)
-                )
-              GROUP BY CAST(g.tmdb_id AS TEXT)
-            `,
-            orderSql: "movie_id"
-          };
+          // global_movies Turso'dan okunur; movie_profiles D1'de olduğundan
+          // iki veritabanı arasında SQL JOIN yapılmaz. Büyük listeler sayfalı tohumlanır.
+          globalSeedSpec = { all: true };
+        } else if (taskType === "create_cards") {
+          rows = await getMissingGlobalMovieRows(env, targetCount);
         } else {
-          const result = await env.DB.prepare(`
-            SELECT CAST(g.tmdb_id AS TEXT) AS movie_id
-            FROM global_movies g
-            WHERE g.tmdb_id IS NOT NULL
-              AND NOT EXISTS (
-                SELECT 1 FROM movie_profiles p
-                WHERE CAST(p.movie_id AS TEXT) = CAST(g.tmdb_id AS TEXT)
-              )
-            GROUP BY CAST(g.tmdb_id AS TEXT)
-            ORDER BY MAX(g.updated_at) DESC, movie_id
-            LIMIT ?
-          `).bind(targetCount).all();
-
+          const result = await env.DB.prepare(
+            "SELECT movie_id FROM movie_profiles ORDER BY updated_at DESC LIMIT ?"
+          ).bind(targetCount).all();
           rows = result.results || [];
         }
 
@@ -1114,7 +1178,7 @@ export async function handleAdmin(request, env, ctx) {
 
       itemPayloads = [...new Map(itemPayloads.map(entry => [entry.key, entry])).values()];
 
-      const taskTotal = directSeedSpec ? directSeedSpec.count : itemPayloads.length;
+      const taskTotal = globalSeedSpec ? 1 : (directSeedSpec ? directSeedSpec.count : itemPayloads.length);
       const taskId = "task_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
 
       await env.DB.prepare(`
@@ -1129,20 +1193,30 @@ export async function handleAdmin(request, env, ctx) {
         taskType,
         taskTarget,
         listType || null,
-        taskTotal ? "pending" : "completed",
+        globalSeedSpec ? "running" : (taskTotal ? "pending" : "completed"),
         taskTotal,
         timestamp,
         timestamp
       ).run();
 
-      if (taskTotal === 0) {
+      if (taskTotal === 0 && !globalSeedSpec) {
         await env.DB.prepare("UPDATE admin_tasks SET finished_at=? WHERE id=?").bind(timestamp, taskId).run();
       }
 
       let insertedItems = 0;
 
       try {
-        if (directSeedSpec && taskTotal > 0) {
+        if (globalSeedSpec) {
+          await env.DB.prepare(`
+            INSERT INTO admin_task_items (
+              id, task_id, item_key, payload_json, status, attempts, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
+          `).bind(
+            crypto.randomUUID(), taskId, "__global_seed__:start",
+            JSON.stringify({ seedGlobalArchive: true, cursor: "" }), timestamp, timestamp
+          ).run();
+          insertedItems = 1;
+        } else if (directSeedSpec && taskTotal > 0) {
           const seeded = await env.DB.prepare(`
             INSERT INTO admin_task_items (
               id, task_id, item_key, payload_json, status, attempts,
@@ -1432,6 +1506,9 @@ export async function handleAdmin(request, env, ctx) {
     }
 
     if (path === "/hf-import/remote/import/start" && request.method === "POST") {
+      if (String(env.DB_ARCHITECTURE_MODE || "dual").toLowerCase() === "dual") {
+        return jsonErr("Film arşivine CSV yazma işlemi geçici olarak duraklatıldı. Turso salt okunur modda; global_movies D1'e taşınmayacak. Turso yazma erişimi yeniden açıldığında aktarım tekrar etkinleştirilecek.", 423);
+      }
       let body;
       try { body = await request.json(); } catch { return jsonErr("Geçersiz JSON", 400); }
       try {
@@ -1445,7 +1522,7 @@ export async function handleAdmin(request, env, ctx) {
         if (!headerReview.matching.length) return jsonErr("CSV içinde tanınan hiçbir sütun yok.", 400);
         const sourceDataset = `remote:${metadata.identity}`;
         const fileHash = createHash("sha256").update(`${metadata.identity}:${metadata.version}:${metadata.size}`).digest("hex");
-        const totalRowsPlaceholder = Number(SETTINGS.csvImport?.admin?.maxTotalRows || Number.MAX_SAFE_INTEGER);
+        const totalRowsPlaceholder = 0; // Uzak dosyada gerçek satır sayısı akış tamamlanana kadar bilinmez.
         const nowTs = Math.floor(Date.now() / 1000);
         const sessionId = `acsv_${sess.user_id}_${fileHash.slice(0, 20)}`;
         await env.DB.prepare(`INSERT OR IGNORE INTO csv_import_sessions
@@ -1458,6 +1535,7 @@ export async function handleAdmin(request, env, ctx) {
         if (Number(session.file_bytes || 0) !== metadata.size || String(session.source_revision || "") !== metadata.version) return jsonErr("Aynı URL için önceki aktarımın dosya sürümü farklı; eski oturum güvenle sürdürülemez.", 409);
         if (session.status === "completed") return jsonRes({ ok: true, completed: true, session, bytesRead: metadata.size, totalBytes: metadata.size });
         if (["cancelled", "failed"].includes(String(session.status))) return jsonErr(`Önceki aktarım ${session.status} durumunda; bu oturum devam ettirilemez.`, 409);
+        const shouldResume = ["pending", "stopped"].includes(String(session.status));
         await env.DB.prepare("UPDATE csv_import_sessions SET status='running', updated_at=? WHERE id=? AND status IN ('pending','stopped','running')")
           .bind(nowTs, sessionId).run();
         session = await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=?").bind(sessionId).first();
@@ -1465,24 +1543,74 @@ export async function handleAdmin(request, env, ctx) {
           (id, owner_id, session_id, source_identity, source_revision, file_size, next_byte, carry_text, utf8_tail, headers_json, confirm_matching_only, status, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, 0, '', '', ?, ?, 'running', ?, ?)`)
           .bind(sessionId, sess.user_id, sessionId, metadata.identity, metadata.version, metadata.size, JSON.stringify(headers), confirmMatchingOnly ? 1 : 0, nowTs, nowTs).run();
+        if (shouldResume) {
+          await env.DB.prepare(`UPDATE remote_csv_import_jobs
+            SET status='running', paused=0, lease_token=NULL, lease_until=NULL, updated_at=?
+            WHERE id=? AND owner_id=? AND status!='completed'`)
+            .bind(nowTs, sessionId, sess.user_id).run();
+        }
         const job = await env.DB.prepare("SELECT * FROM remote_csv_import_jobs WHERE id=? AND owner_id=?").bind(sessionId, sess.user_id).first();
         if (!job || String(job.source_identity) !== metadata.identity || String(job.source_revision) !== metadata.version || Number(job.file_size) !== metadata.size) return jsonErr("Uzak CSV aktarım işi mevcut kaynakla uyuşmuyor.", 409);
         return jsonRes({ ok: true, jobId: sessionId, session, bytesRead: Number(job.next_byte || 0), totalBytes: metadata.size, rowsProcessed: Number(session.next_row || 0), resumed: Number(job.next_byte || 0) > 0 });
       } catch (error) { return jsonErr(error.message || "Uzak CSV aktarımı başlatılamadı.", error.status || 400); }
     }
 
-    if (path === "/hf-import/remote/import/step" && request.method === "POST") {
+    if (path === "/hf-import/remote/import/stop" && request.method === "POST") {
+      if (String(env.DB_ARCHITECTURE_MODE || "dual").toLowerCase() === "dual") {
+        return jsonErr("Turso arşiv yazmaları geçici olarak kapalı; uzak CSV aktarımı duraklatılmış durumda.", 423);
+      }
       let body;
       try { body = await request.json(); } catch { return jsonErr("Geçersiz JSON", 400); }
       const jobId = String(body.jobId || "");
+      if (!jobId) return jsonErr("jobId gerekli.", 400);
+      const job = await env.DB.prepare("SELECT * FROM remote_csv_import_jobs WHERE id=? AND owner_id=?")
+        .bind(jobId, sess.user_id).first();
+      if (!job) return jsonErr("Uzak CSV aktarım işi bulunamadı.", 404);
+      if (job.status === "completed") return jsonErr("Aktarım zaten tamamlandı.", 409);
+      const nowTs = now();
+      await env.DB.batch([
+        env.DB.prepare(`UPDATE remote_csv_import_jobs
+          SET paused=1, lease_token=NULL, lease_until=NULL, updated_at=?
+          WHERE id=? AND owner_id=? AND status='running'`)
+          .bind(nowTs, jobId, sess.user_id),
+        env.DB.prepare(`UPDATE csv_import_sessions SET status='stopped', updated_at=?
+          WHERE id=? AND owner_type='admin' AND owner_id=? AND status='running'`)
+          .bind(nowTs, job.session_id, sess.user_id)
+      ]);
+      return jsonRes({ ok: true, stopped: true, jobId });
+    }
+
+    if (path === "/hf-import/remote/import/step" && request.method === "POST") {
+      if (String(env.DB_ARCHITECTURE_MODE || "dual").toLowerCase() === "dual") {
+        return jsonErr("Film arşivine CSV yazma işlemi geçici olarak duraklatıldı. Turso salt okunur modda; global_movies D1'e taşınmayacak. Turso yazma erişimi yeniden açıldığında aktarım tekrar etkinleştirilecek.", 423);
+      }
+      let body;
+      try { body = await request.json(); } catch { return jsonErr("Geçersiz JSON", 400); }
+      const jobId = String(body.jobId || "");
+      let leaseToken = null;
+      const releaseLease = async () => {
+        if (!leaseToken) return;
+        await env.DB.prepare("UPDATE remote_csv_import_jobs SET lease_token=NULL, lease_until=NULL, updated_at=? WHERE id=? AND owner_id=? AND lease_token=?")
+          .bind(now(), jobId, sess.user_id, leaseToken).run().catch(() => {});
+      };
       try {
-        const job = await env.DB.prepare("SELECT * FROM remote_csv_import_jobs WHERE id=? AND owner_id=?").bind(jobId, sess.user_id).first();
-        if (!job) return jsonErr("Uzak CSV aktarım işi bulunamadı.", 404);
-        const session = await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=? AND owner_type='admin' AND owner_id=?").bind(job.session_id, sess.user_id).first();
+        const existingJob = await env.DB.prepare("SELECT * FROM remote_csv_import_jobs WHERE id=? AND owner_id=?").bind(jobId, sess.user_id).first();
+        if (!existingJob) return jsonErr("Uzak CSV aktarım işi bulunamadı.", 404);
+        const session = await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=? AND owner_type='admin' AND owner_id=?").bind(existingJob.session_id, sess.user_id).first();
         if (!session) return jsonErr("CSV aktarım oturumu bulunamadı.", 404);
-        if (String(session.status) !== "running") return jsonErr(`CSV aktarım oturumu ${session.status} durumunda; önce yeniden başlatın.`, 409);
-        if (job.status === "completed" || session.status === "completed") return jsonRes({ ok: true, completed: true, bytesRead: Number(job.file_size), totalBytes: Number(job.file_size), rowsProcessed: Number(session.next_row), session });
-        if (Number(job.next_byte) >= Number(job.file_size)) return jsonErr("Uzak CSV işaretçisi dosya sonunu aştı.", 409);
+        if (existingJob.status === "completed" || session.status === "completed") return jsonRes({ ok: true, completed: true, bytesRead: Number(existingJob.file_size), totalBytes: Number(existingJob.file_size), rowsProcessed: Number(session.next_row), session });
+        if (String(session.status) !== "running" || Number(existingJob.paused || 0) === 1) return jsonErr("Uzak CSV aktarımı duraklatılmış. Aynı URL ve sürümle yeniden başlatarak kaldığı yerden devam edebilirsiniz.", 409);
+        leaseToken = crypto.randomUUID();
+        const leaseNow = now();
+        const leaseSeconds = Math.max(30, Number(SETTINGS.csvImport?.remote?.leaseSeconds || 90));
+        const job = await env.DB.prepare(`UPDATE remote_csv_import_jobs
+          SET lease_token=?, lease_until=?, updated_at=?
+          WHERE id=? AND owner_id=? AND status='running' AND paused=0
+            AND (lease_until IS NULL OR lease_until < ?)
+          RETURNING *`)
+          .bind(leaseToken, leaseNow + leaseSeconds, leaseNow, jobId, sess.user_id, leaseNow).first();
+        if (!job) return jsonErr("Bu uzak CSV işi başka bir Vercel isteği tarafından işleniyor. Biraz bekleyip yeniden deneyin.", 409);
+        if (Number(job.next_byte) >= Number(job.file_size)) { await releaseLease(); return jsonErr("Uzak CSV işaretçisi dosya sonunu aştı.", 409); }
         const rangeSize = Number(SETTINGS.csvImport?.remote?.maxRangeBytes || 1048576);
         const startByte = Number(job.next_byte);
         const endByte = Math.min(Number(job.file_size) - 1, startByte + rangeSize - 1);
@@ -1495,12 +1623,12 @@ export async function handleAdmin(request, env, ctx) {
         let headerConsumed = Number(job.header_consumed || 0) === 1;
         if (!headerConsumed && records.length) {
           const found = records.shift().map((value, index) => String(value || "").trim().replace(/^\uFEFF/, "") || `column_${index + 1}`);
-          if (JSON.stringify(found) !== JSON.stringify(headers)) return jsonErr("Uzak CSV başlıkları aktarım sırasında değişti.", 409);
+          if (JSON.stringify(found) !== JSON.stringify(headers)) { await releaseLease(); return jsonErr("Uzak CSV başlıkları aktarım sırasında değişti.", 409); }
           headerConsumed = true;
         }
-        if (!headers.length) return jsonErr("Uzak CSV başlık satırı bulunamadı.", 400);
+        if (!headers.length) { await releaseLease(); return jsonErr("Uzak CSV başlık satırı bulunamadı.", 400); }
         const rows = remoteCsvRows(records, headers);
-        const maxRows = 200;
+        const maxRows = Math.max(1, Math.min(1000, Number(SETTINGS.csvImport?.remote?.maxRowsPerBatch || 200)));
         let currentSession = session;
         for (let offset = 0, batchNo = 0; offset < rows.length; offset += maxRows, batchNo++) {
           const batch = rows.slice(offset, offset + maxRows);
@@ -1513,24 +1641,31 @@ export async function handleAdmin(request, env, ctx) {
         const nextTail = decoded.tail;
         const nowTs = Math.floor(Date.now() / 1000);
         if (eof) {
-          if (nextCarry || nextTail) return jsonErr("Uzak CSV dosyasının son satırı güvenli biçimde çözümlenemedi.", 400);
-          if (!Number(currentSession.next_row || 0)) return jsonErr("CSV içinde veri satırı bulunamadı.", 400);
-          await env.DB.batch([
-            env.DB.prepare("UPDATE remote_csv_import_jobs SET next_byte=?, carry_text='', utf8_tail='', header_consumed=?, status='completed', updated_at=? WHERE id=? AND owner_id=?")
-              .bind(nextByte, headerConsumed ? 1 : 0, nowTs, jobId, sess.user_id),
-            env.DB.prepare("UPDATE csv_import_sessions SET total_rows=next_row, status='completed', updated_at=?, finished_at=?, error_log=NULL WHERE id=? AND owner_type='admin' AND owner_id=?")
-              .bind(nowTs, nowTs, session.id, sess.user_id)
+          if (nextCarry || nextTail) { await releaseLease(); return jsonErr("Uzak CSV dosyasının son satırı güvenli biçimde çözümlenemedi.", 400); }
+          if (!Number(currentSession.next_row || 0)) { await releaseLease(); return jsonErr("CSV içinde veri satırı bulunamadı.", 400); }
+          const completion = await env.DB.batch([
+            env.DB.prepare("UPDATE remote_csv_import_jobs SET next_byte=?, carry_text='', utf8_tail='', header_consumed=?, status='completed', lease_token=NULL, lease_until=NULL, updated_at=? WHERE id=? AND owner_id=? AND lease_token=? AND paused=0")
+              .bind(nextByte, headerConsumed ? 1 : 0, nowTs, jobId, sess.user_id, leaseToken),
+            env.DB.prepare(`UPDATE csv_import_sessions SET total_rows=next_row, status='completed', updated_at=?, finished_at=?, error_log=NULL
+              WHERE id=? AND owner_type='admin' AND owner_id=?
+                AND EXISTS (SELECT 1 FROM remote_csv_import_jobs WHERE id=? AND status='completed' AND next_byte=?)`)
+              .bind(nowTs, nowTs, session.id, sess.user_id, jobId, nextByte)
           ]);
+          if (Number(completion?.[0]?.meta?.changes || 0) < 1) return jsonErr("Aktarım durduruldu veya işlem kilidi kaybedildi; aynı URL ile güvenle devam edebilirsiniz.", 409);
           currentSession = await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=?").bind(session.id).first();
           return jsonRes({ ok: true, completed: true, bytesRead: nextByte, totalBytes: Number(job.file_size), rowsProcessed: Number(currentSession.next_row), session: currentSession });
         }
-        await env.DB.prepare("UPDATE remote_csv_import_jobs SET next_byte=?, carry_text=?, utf8_tail=?, header_consumed=?, updated_at=? WHERE id=? AND owner_id=? AND status='running'")
-          .bind(nextByte, nextCarry, nextTail, headerConsumed ? 1 : 0, nowTs, jobId, sess.user_id).run();
+        const progressUpdate = await env.DB.prepare("UPDATE remote_csv_import_jobs SET next_byte=?, carry_text=?, utf8_tail=?, header_consumed=?, lease_token=NULL, lease_until=NULL, updated_at=? WHERE id=? AND owner_id=? AND status='running' AND paused=0 AND lease_token=?")
+          .bind(nextByte, nextCarry, nextTail, headerConsumed ? 1 : 0, nowTs, jobId, sess.user_id, leaseToken).run();
+        if (Number(progressUpdate?.meta?.changes || 0) < 1) return jsonErr("Aktarım durduruldu veya işlem kilidi kaybedildi; aynı URL ile güvenle devam edebilirsiniz.", 409);
         currentSession = await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=?").bind(session.id).first();
         return jsonRes({ ok: true, completed: false, bytesRead: nextByte, totalBytes: Number(job.file_size), rowsProcessed: Number(currentSession.next_row), session: currentSession });
       } catch (error) {
         const message = String(error.message || "Uzak CSV aktarım adımı başarısız.").replace(/[\r\n]+/g, " ").slice(0, 1000);
-        if (jobId) await env.DB.prepare("UPDATE csv_import_sessions SET error_log=?, updated_at=? WHERE id=? AND owner_type='admin' AND owner_id=? AND status='running'").bind(message, Math.floor(Date.now()/1000), jobId, sess.user_id).run().catch(() => {});
+        if (jobId) {
+          await releaseLease();
+          await env.DB.prepare("UPDATE csv_import_sessions SET error_log=?, updated_at=? WHERE id=? AND owner_type='admin' AND owner_id=? AND status='running'").bind(message, Math.floor(Date.now()/1000), jobId, sess.user_id).run().catch(() => {});
+        }
         return jsonErr(message, error.status || 500);
       }
     }
@@ -1544,7 +1679,14 @@ export async function handleAdmin(request, env, ctx) {
 
     if (path === "/hf-import/schema" && request.method === "GET") {
       const schema = SETTINGS.csvImport?.admin || { fields: [], maxChunkRows: 10000, maxChunkBytes: 3500000 };
-      return jsonRes({ ok: true, schema, headerReview: getAdminCsvHeaderReview(url.searchParams.getAll("header")) });
+      const writeEnabled = String(env.DB_ARCHITECTURE_MODE || "dual").toLowerCase() === "turso";
+      return jsonRes({
+        ok: true,
+        schema,
+        writeEnabled,
+        pauseReason: writeEnabled ? null : "Turso'daki global film arşivi geçici olarak salt okunur. CSV arşiv yüklemeleri D1'e yönlendirilmeyecek; Turso'ya dönüş aşamasında yeniden açılacak.",
+        headerReview: getAdminCsvHeaderReview(url.searchParams.getAll("header"))
+      });
     }
 
     if (path === "/hf-import/file/sessions" && request.method === "GET") {
@@ -1561,6 +1703,9 @@ export async function handleAdmin(request, env, ctx) {
     }
 
     if (path === "/hf-import/file/start" && request.method === "POST") {
+      if (String(env.DB_ARCHITECTURE_MODE || "dual").toLowerCase() === "dual") {
+        return jsonErr("Film arşivine CSV yazma işlemi geçici olarak duraklatıldı. Turso salt okunur modda; global_movies D1'e taşınmayacak. Turso yazma erişimi yeniden açıldığında aktarım tekrar etkinleştirilecek.", 423);
+      }
       let body;
       try {
         body = await request.json();
@@ -1653,6 +1798,9 @@ export async function handleAdmin(request, env, ctx) {
     }
 
     if (path === "/hf-import/file/chunk" && request.method === "POST") {
+      if (String(env.DB_ARCHITECTURE_MODE || "dual").toLowerCase() === "dual") {
+        return jsonErr("Film arşivine CSV yazma işlemi geçici olarak duraklatıldı. Turso salt okunur modda; global_movies D1'e taşınmayacak. Turso yazma erişimi yeniden açıldığında aktarım tekrar etkinleştirilecek.", 423);
+      }
       let body;
       try {
         body = await request.json();
@@ -1687,20 +1835,22 @@ export async function handleAdmin(request, env, ctx) {
 
       if (!session) return jsonErr("Aktarım kaydı bulunamadı", 404);
 
-      const prior = await env.DB.prepare(
-        "SELECT result_json FROM csv_import_session_chunks WHERE session_id=? AND chunk_index=?"
-      ).bind(sessionId, chunkIndex).first();
-
-      if (prior) {
+      const chunkHash = createHash("sha256").update(stableJSON({ startRow, chunkIndex, rows })).digest("hex");
+      const loadPriorChunk = async () => env.DB.prepare(
+        "SELECT result_json FROM csv_import_session_chunks WHERE session_id=? AND (chunk_index=? OR start_row=?) ORDER BY CASE WHEN chunk_index=? THEN 0 ELSE 1 END LIMIT 1"
+      ).bind(sessionId, chunkIndex, startRow, chunkIndex).first();
+      const returnDuplicateChunk = async priorChunk => {
+        const recorded = safeJSON(priorChunk?.result_json, {});
+        if (recorded.chunkHash !== chunkHash) return jsonErr("Aynı CSV oturumunda aynı satır aralığı farklı içerikle yeniden gönderildi; aktarım güvenlik için durduruldu.", 409);
         return jsonRes({
           ok: true,
-          ...safeJSON(prior.result_json, {}),
+          ...recorded,
           duplicate: true,
-          session: await env.DB.prepare(
-            "SELECT * FROM csv_import_sessions WHERE id=?"
-          ).bind(sessionId).first()
+          session: await env.DB.prepare("SELECT * FROM csv_import_sessions WHERE id=?").bind(sessionId).first()
         });
-      }
+      };
+      const prior = await loadPriorChunk();
+      if (prior) return returnDuplicateChunk(prior);
 
       if (session.status !== "running") {
         return jsonErr(`Aktarım durumu ${session.status}; önce devam ettirin.`, 409);
@@ -1717,27 +1867,36 @@ export async function handleAdmin(request, env, ctx) {
       const nowTs = now();
       const endRow = startRow + rows.length;
 
-      const result = await _upsertGlobalRows(
-        env,
-        rows,
-        session.source_dataset || session.file_name || "admin-upload.csv",
-        session.source_revision,
-        counts => [
-          env.DB.prepare(`INSERT INTO csv_import_session_chunks (session_id, chunk_index, start_row, end_row, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
-            .bind(sessionId, chunkIndex, startRow, endRow, JSON.stringify(counts), nowTs),
-          env.DB.prepare(`UPDATE csv_import_sessions SET next_row=?, inserted_rows=inserted_rows+?, skipped_rows=skipped_rows+?, invalid_fields=invalid_fields+?, error_log=NULL, status=?, updated_at=?, finished_at=? WHERE id=? AND status='running'`)
-            .bind(
-              endRow,
-              counts.inserted,
-              counts.skipped,
-              counts.invalidFields,
-              endRow >= Number(session.total_rows) ? "completed" : "running",
-              nowTs,
-              endRow >= Number(session.total_rows) ? nowTs : null,
-              sessionId
-            )
-        ]
-      );
+      let result;
+      try {
+        result = await _upsertGlobalRows(
+          env,
+          rows,
+          session.source_dataset || session.file_name || "admin-upload.csv",
+          session.source_revision,
+          counts => [
+            env.DB.prepare(`INSERT INTO csv_import_session_chunks (session_id, chunk_index, start_row, end_row, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
+              .bind(sessionId, chunkIndex, startRow, endRow, JSON.stringify({ ...counts, chunkHash }), nowTs),
+            env.DB.prepare(`UPDATE csv_import_sessions SET next_row=?, inserted_rows=inserted_rows+?, skipped_rows=skipped_rows+?, invalid_fields=invalid_fields+?, error_log=NULL, status=?, updated_at=?, finished_at=? WHERE id=? AND status='running' AND next_row=?`)
+              .bind(
+                endRow,
+                counts.inserted,
+                counts.skipped,
+                counts.invalidFields,
+                endRow >= Number(session.total_rows) ? "completed" : "running",
+                nowTs,
+                endRow >= Number(session.total_rows) ? nowTs : null,
+                sessionId,
+                startRow
+              )
+          ]
+        );
+      } catch (error) {
+        const raced = await loadPriorChunk().catch(() => null);
+        if (raced) return returnDuplicateChunk(raced);
+        if (/csv import chunk out of sequence/i.test(String(error?.message || error))) return jsonErr("CSV parçası başka bir istek tarafından işlendi; son kayıtlı parçadan devam edin.", 409);
+        throw error;
+      }
 
       const updated = await env.DB.prepare(
         "SELECT * FROM csv_import_sessions WHERE id=?"
@@ -1799,6 +1958,36 @@ export async function handleAdmin(request, env, ctx) {
       return jsonRes({ ok: true, status: "cancelled" });
     }
 
+    if (path === "/hf-import/file/errors" && request.method === "GET") {
+      const sessionId = String(url.searchParams.get("id") || "");
+      if (!sessionId) return jsonErr("sessionId gerekli.", 400);
+      const session = await env.DB.prepare("SELECT id FROM csv_import_sessions WHERE id=? AND owner_type='admin' AND owner_id=?")
+        .bind(sessionId, sess.user_id).first();
+      if (!session) return jsonErr("CSV aktarım oturumu bulunamadı.", 404);
+      const totalRow = await env.DB.prepare(`SELECT COALESCE(SUM(CAST(json_extract(result_json, '$.invalidFields') AS INTEGER)), 0) AS total
+        FROM csv_import_session_chunks WHERE session_id=?`).bind(sessionId).first();
+      const chunks = await env.DB.prepare(`SELECT start_row, result_json FROM csv_import_session_chunks
+        WHERE session_id=? ORDER BY start_row DESC LIMIT 500`).bind(sessionId).all();
+      const errors = [];
+      for (const chunk of chunks.results || []) {
+        const result = safeJSON(chunk.result_json, {});
+        for (const error of result.fieldErrors || []) {
+          errors.push({
+            rowNumber: Number(chunk.start_row || 0) + Number(error.rowOffset || 0) + 2,
+            csvColumn: String(error.header || ""),
+            mappedField: String(error.field || ""),
+            errorType: String(error.reason || "invalid_value"),
+            expectedType: String(error.expectedType || ""),
+            safeValue: String(error.safeValue || ""),
+            action: String(error.action || "preserved_existing")
+          });
+          if (errors.length >= 200) break;
+        }
+        if (errors.length >= 200) break;
+      }
+      return jsonRes({ ok: true, totalErrors: Number(totalRow?.total || 0), shown: errors.length, truncated: Number(totalRow?.total || 0) > errors.length, errors });
+    }
+
     if (path === "/hf-import/file/status" && request.method === "GET") {
       const id = String(url.searchParams.get("id") || "");
       if (!id) return jsonErr("id gerekli", 400);
@@ -1813,6 +2002,9 @@ export async function handleAdmin(request, env, ctx) {
       return jsonRes({ ok: true, session });
            }
         if (path === "/hf-import/start" && request.method === "POST") {
+      if (String(env.DB_ARCHITECTURE_MODE || "dual").toLowerCase() === "dual") {
+        return jsonErr("Film arşivine CSV yazma işlemi geçici olarak duraklatıldı. Turso salt okunur modda; global_movies D1'e taşınmayacak. Turso yazma erişimi yeniden açıldığında aktarım tekrar etkinleştirilecek.", 423);
+      }
       let body;
       try {
         body = await request.json();
@@ -1856,6 +2048,9 @@ export async function handleAdmin(request, env, ctx) {
     }
 
     if (path === "/hf-import/chunk" && request.method === "POST") {
+      if (String(env.DB_ARCHITECTURE_MODE || "dual").toLowerCase() === "dual") {
+        return jsonErr("Film arşivine CSV yazma işlemi geçici olarak duraklatıldı. Turso salt okunur modda; global_movies D1'e taşınmayacak. Turso yazma erişimi yeniden açıldığında aktarım tekrar etkinleştirilecek.", 423);
+      }
       let body;
       try {
         body = await request.json();
@@ -1897,7 +2092,7 @@ export async function handleAdmin(request, env, ctx) {
         const newCompleted = Number(job.completed_chunks || 0) + 1;
         const status = newCompleted >= Number(job.source_total_chunks) ? "completed" : "running";
         const finishedAt = status === "completed" ? nowTs : null;
-        const resultJson = JSON.stringify({ inserted: result.inserted, updated: result.updated, skipped: result.skipped, invalidFields: result.invalidFields, chunkIndex });
+        const resultJson = JSON.stringify({ inserted: result.inserted, updated: result.updated, skipped: result.skipped, invalidFields: result.invalidFields, fieldErrors: result.fieldErrors || [], chunkIndex });
         await env.DB.batch([
           env.DB.prepare(`INSERT INTO import_job_chunks (job_id, chunk_index, chunk_hash, row_count, inserted_rows, skipped_rows, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
             .bind(jobId, chunkIndex, chunkHash, rows.length, result.inserted, result.skipped, resultJson, nowTs),

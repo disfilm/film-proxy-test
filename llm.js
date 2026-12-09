@@ -2,11 +2,12 @@
 // Faz 7 Aşama A: Gemini %60 + Groq %40 ayrı süre bütçesi, Groq için minimum 1 deneme payı
 // Faz 8 Phase B-2: in-flight lock + exponential backoff + token logging + RPM soft check
 import SETTINGS from "./settings.js";
-import { loadDeadKeys, isKeyDeadForModel, markDeadKey, logLlmCall, getDailyModelCalls, safeJSON, checkLlmRpm, acquireInFlightLock, simpleHash } from "./db.js";
+import { loadDeadKeys, isKeyDeadForModel, isProviderModelDead, markDeadKey, logLlmCall, getDailyModelCalls, safeJSON, checkLlmRpm, acquireInFlightLock, simpleHash } from "./db.js";
 
 export const GEMINI_MODEL_CHAIN = [...SETTINGS.llm.gemini.modelChain];
 export const GEMINI_MODEL_DEFAULT = SETTINGS.llm.gemini.defaultModel;
 export const GROQ_MODEL_CHAIN = [...SETTINGS.llm.groq.modelChain];
+export const CLOUDFLARE_MODEL_CHAIN = [...SETTINGS.llm.cloudflare.modelChain];
 export const GROQ_MODEL_DEFAULT = SETTINGS.llm.groq.defaultModel;
 const GROQ_BASE = SETTINGS.integrations.groqBaseUrl;
 const GOOGLE_INTERACTIONS = `${SETTINGS.integrations.geminiBaseUrl}/interactions`;
@@ -14,6 +15,7 @@ const GOOGLE_GENERATE = `${SETTINGS.integrations.geminiBaseUrl}/models`;
 const GROQ_TPM_BUDGET = SETTINGS.llm.groq.tpmBudget;
 const LLM_DEADLINE_MS = SETTINGS.llm.deadlineMs;
 const GEMINI_BUDGET_RATIO = SETTINGS.llm.geminiBudgetRatio;
+const CLOUDFLARE_BUDGET_RATIO = SETTINGS.llm.cloudflareBudgetRatio;
 
 function makeAbortError(message = "İstemci isteği iptal etti.") {
   try { return new DOMException(message, "AbortError"); }
@@ -111,6 +113,13 @@ export function buildGeminiChain(env) {
   const push = (m) => { const n = normalizeModelName(m); if (!n || seen.has(n)) return; seen.add(n); chain.push(n); };
   push(env.GEMINI_MODEL);
   for (const m of GEMINI_MODEL_CHAIN) push(m);
+  return chain;
+}
+export function buildCloudflareChain(env) {
+  const seen = new Set(), chain = [];
+  const push = (m) => { const n = String(m || "").trim(); if (!n || seen.has(n)) return; seen.add(n); chain.push(n); };
+  push(env.CLOUDFLARE_AI_MODEL);
+  for (const m of CLOUDFLARE_MODEL_CHAIN) push(m);
   return chain;
 }
 function orderGeminiModels(chain) {
@@ -385,6 +394,163 @@ async function callGeminiModel(env, key, model, prompt, outerSignal) {
     throw new Error(errors.join(" | "));
   }
 }
+function utcDayKey() { return new Date().toISOString().slice(0, 10); }
+function estimateCloudflareMilliNeurons(model, inputTokens, outputTokens) {
+  const rates = SETTINGS.llm.cloudflare.neuronsPerMillionTokens[model];
+  if (!rates) return null;
+  const raw = (Math.max(0, inputTokens) * Number(rates.input || 0) + Math.max(0, outputTokens) * Number(rates.output || 0)) / 1000;
+  return Math.max(1, Math.ceil(raw * Number(SETTINGS.llm.cloudflare.reservationSafetyFactor || 1.25)));
+}
+async function reserveCloudflareBudget(env, model, prompt, maxOutputTokens, priority = "normal") {
+  if (!env.DB) return null;
+  const day = utcDayKey();
+  const inputTokens = estimateTokens(prompt);
+  const reserve = estimateCloudflareMilliNeurons(model, inputTokens, maxOutputTokens);
+  if (reserve == null) return null;
+  const dailyLimit = Math.max(1, Number(SETTINGS.llm.cloudflare.dailyNeuronLimit || 10000));
+  const priorityLimit = Number(SETTINGS.llm.cloudflare.priorityCeilings[priority] || SETTINGS.llm.cloudflare.priorityCeilings.normal || dailyLimit);
+  const ceiling = Math.floor(Math.min(dailyLimit, priorityLimit) * 1000);
+  if (reserve > ceiling) return null;
+  const result = await env.DB.prepare(`
+    INSERT INTO cloudflare_ai_daily_usage
+      (day_utc, reserved_millineurons, consumed_millineurons, request_count, updated_at)
+    VALUES (?, ?, 0, 0, ?)
+    ON CONFLICT(day_utc) DO UPDATE SET
+      reserved_millineurons = reserved_millineurons + excluded.reserved_millineurons,
+      updated_at = excluded.updated_at
+    WHERE consumed_millineurons + reserved_millineurons + excluded.reserved_millineurons <= ?
+  `).bind(day, reserve, Math.floor(Date.now() / 1000), ceiling).run();
+  if (Number(result?.meta?.changes || 0) < 1) return null;
+  return { day, reserve, inputTokens };
+}
+async function settleCloudflareBudget(env, reservation, model, usage, success, fallbackOutputText = "") {
+  if (!reservation || !env.DB) return;
+  const rates = SETTINGS.llm.cloudflare.neuronsPerMillionTokens[model] || { input: 0, output: 0 };
+  const inputTokens = Number(usage?.prompt_tokens ?? usage?.input_tokens ?? reservation.inputTokens);
+  const outputTokens = Number(usage?.completion_tokens ?? usage?.output_tokens ?? estimateTokens(fallbackOutputText));
+  const actual = success
+    ? Math.max(0, Math.ceil((inputTokens * Number(rates.input || 0) + outputTokens * Number(rates.output || 0)) / 1000))
+    : 0;
+  await env.DB.prepare(`
+    UPDATE cloudflare_ai_daily_usage
+    SET reserved_millineurons = MAX(0, reserved_millineurons - ?),
+        consumed_millineurons = consumed_millineurons + ?,
+        request_count = request_count + ?,
+        updated_at = ?
+    WHERE day_utc = ?
+  `).bind(reservation.reserve, actual, success ? 1 : 0, Math.floor(Date.now() / 1000), reservation.day).run().catch(error => {
+    console.warn("[cloudflare-ai-budget-settle]", error?.message || error);
+  });
+}
+async function callCloudflareModel(env, model, prompt, maxOutputTokens, outerSignal, messages = null) {
+  const account = String(env.CLOUDFLARE_ACCOUNT_ID || "").trim();
+  const token = String(env.CFWAI_API_KEY_1 || "").trim();
+  const gateway = String(env.CLOUDFLARE_GATEWAY_ID || "").trim();
+  if (!account || !token || !gateway) throw new Error("Cloudflare Workers AI yapılandırması eksik.");
+  const url = `${SETTINGS.llm.cloudflare.baseUrl}/${encodeURIComponent(account)}/ai/v1/chat/completions`;
+  const data = await fetchJSON(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+      "cf-aig-gateway-id": gateway,
+      "cf-aig-metadata": JSON.stringify({ application: "disfilm", provider: "cloudflare-workers-ai", model, task: messages ? "vision" : "text" }),
+      "cf-aig-collect-log-payload": SETTINGS.llm.cloudflare.gatewayLogPayload ? "true" : "false",
+      "cf-aig-max-attempts": "1"
+    },
+    body: JSON.stringify({
+      model,
+      messages: messages || [{ role: "user", content: prompt }],
+      temperature: 0.2,
+      max_tokens: Math.max(1, Math.floor(Number(maxOutputTokens) || 800))
+    })
+  }, `Cloudflare Workers AI ${model}`, SETTINGS.llm.cloudflare.timeoutMs, outerSignal);
+  const text = data?.choices?.[0]?.message?.content;
+  const content = Array.isArray(text) ? text.map(part => part?.text || "").join("\\n") : String(text || "");
+  if (!content.trim()) throw new Error(`Cloudflare Workers AI ${model} boş yanıt döndürdü.`);
+  return {
+    text: content,
+    promptTokens: data?.usage?.prompt_tokens ?? null,
+    outputTokens: data?.usage?.completion_tokens ?? null,
+    usage: data?.usage || null
+  };
+}
+
+export async function callCloudflareEmbedding(env, input, outerSignal, priority = "low") {
+  const account = String(env.CLOUDFLARE_ACCOUNT_ID || "").trim();
+  const token = String(env.CFWAI_API_KEY_1 || "").trim();
+  const gateway = String(env.CLOUDFLARE_GATEWAY_ID || "").trim();
+  if (!account || !token || !gateway) throw new Error("Cloudflare Workers AI yapılandırması eksik.");
+  const model = SETTINGS.llm.cloudflare.embeddingModel || "@cf/baai/bge-m3";
+  const inputs = (Array.isArray(input) ? input : [input]).map(value => String(value ?? "").trim()).filter(Boolean);
+  if (!inputs.length) return { embeddings: [], model, provider: "cloudflare", usage: null };
+  const prompt = inputs.join("\n");
+  const reservation = await reserveCloudflareBudget(env, model, prompt, 0, priority);
+  if (!reservation) throw new Error("Cloudflare Workers AI Neuron bütçesinde embedding isteği için yeterli pay yok.");
+  const started = Date.now();
+  try {
+    const data = await fetchJSON(`${SETTINGS.llm.cloudflare.baseUrl}/${encodeURIComponent(account)}/ai/v1/embeddings`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+        "cf-aig-gateway-id": gateway,
+        "cf-aig-metadata": JSON.stringify({ application: "disfilm", provider: "cloudflare-workers-ai", model, task: "embedding" }),
+        "cf-aig-collect-log-payload": SETTINGS.llm.cloudflare.gatewayLogPayload ? "true" : "false",
+        "cf-aig-max-attempts": "1"
+      },
+      body: JSON.stringify({ model, input: inputs })
+    }, `Cloudflare Workers AI embedding ${model}`, SETTINGS.llm.cloudflare.timeoutMs, outerSignal);
+    const vectors = (data?.data || data?.result?.data || []).map(item => item?.embedding).filter(Array.isArray);
+    if (vectors.length !== inputs.length) throw new Error("Cloudflare Workers AI embedding yanıtındaki vektör sayısı giriş sayısıyla eşleşmiyor.");
+    await settleCloudflareBudget(env, reservation, model, data?.usage || null, true);
+    logLlmCall(env, "cloudflare", model, 1, true, Date.now() - started, null, {
+      inputTokens: data?.usage?.prompt_tokens ?? estimateTokens(prompt),
+      outputTokens: 0, wasFallback: false, fromCache: false, httpStatus: 200, retryCount: 0, method: "embeddings"
+    });
+    return { embeddings: vectors, model, provider: "cloudflare", usage: data?.usage || null };
+  } catch (error) {
+    await settleCloudflareBudget(env, reservation, model, null, false);
+    throw error;
+  }
+}
+
+export async function callCloudflareVision(env, messages, promptForBudget, maxOutputTokens, outerSignal) {
+  const models = SETTINGS.llm.cloudflare.visionModelChain || [];
+  const prompt = `${String(promptForBudget || "")}\n${"image input ".repeat(Math.max(1, (messages?.[0]?.content || []).filter(x => x?.type === "image_url").length) * 1024)}`;
+  const errors = [];
+  for (const model of models) {
+    throwIfAborted(outerSignal);
+    if (isProviderModelDead(await loadDeadKeys(env), "cloudflare", model, 1)) continue;
+    const reservation = await reserveCloudflareBudget(env, model, prompt, maxOutputTokens, "high").catch(() => null);
+    if (!reservation) continue;
+    const started = Date.now();
+    try {
+      const result = await callCloudflareModel(env, model, prompt, maxOutputTokens, outerSignal, messages);
+      await settleCloudflareBudget(env, reservation, model, result.usage, true, result.text);
+      logLlmCall(env, "cloudflare", model, 1, true, Date.now() - started, null, {
+        inputTokens: result.promptTokens ?? estimateTokens(prompt),
+        outputTokens: result.outputTokens ?? estimateTokens(result.text),
+        wasFallback: true, fromCache: false, httpStatus: 200, retryCount: 0, method: "visual-analysis"
+      });
+      return { ...result, model, provider: "cloudflare", method: "chat.completions-vision", keySlot: 1 };
+    } catch (error) {
+      await settleCloudflareBudget(env, reservation, model, null, false);
+      if (outerSignal?.aborted || error?.name === "AbortError") throw makeAbortError();
+      const msg = String(error?.message || error);
+      errors.push(`${model}: ${msg.slice(0, 140)}`);
+      const cls = classifyError(msg);
+      if (cls.type === "ratelimit-daily" || /daily|per day|daily limit|günlük/i.test(msg)) {
+        const tomorrow = new Date(); tomorrow.setUTCHours(0, 0, 0, 0); tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+        await markDeadKey(env, "cloudflare", 1, Math.floor(tomorrow.getTime() / 1000) + 3600, msg.slice(0, 200), "");
+      } else if (cls.cooldown) {
+        await markDeadKey(env, "cloudflare", 1, Math.floor(Date.now() / 1000) + cls.cooldown, msg.slice(0, 200), model);
+      }
+    }
+  }
+  throw new Error(`Cloudflare Workers AI görsel analiz zinciri başarısız: ${errors.join(" | ") || "uygun model/kota bulunamadı"}`);
+}
+
 async function callGroq(env, key, model, prompt, maxOutputTokens, useSearch, outerSignal) {
   const promptTokens = estimateTokens(prompt);
   const requestedOutput = Number(maxOutputTokens);
@@ -416,13 +582,70 @@ async function callGroq(env, key, model, prompt, maxOutputTokens, useSearch, out
   const usage = data?.usage || {};
   return { text, promptTokens: usage.prompt_tokens ?? null, outputTokens: usage.completion_tokens ?? null };
 }
-async function callGroqModel(env, key, model, prompt, maxOutputTokens, useSearch, outerSignal) {
-  if (!useSearch) return callGroq(env, key, model, prompt, maxOutputTokens, false, outerSignal);
+export async function testCloudflareAi(env, model, signal) {
+  const chosenModel = model || SETTINGS.llm.cloudflare.defaultModel;
+  const prompt = 'Return exactly this JSON: {"ok":true}';
+  const reservation = await reserveCloudflareBudget(env, chosenModel, prompt, 64, "low");
+  if (!reservation) throw new Error("Cloudflare Workers AI günlük Neuron bütçesi test isteği için yetersiz.");
+  const startedAt = Date.now();
   try {
+    const result = await callCloudflareModel(env, chosenModel, prompt, 64, signal);
+    await settleCloudflareBudget(env, reservation, chosenModel, result.usage, true, result.text);
+    if (!String(result.text || "").trim()) throw new Error("Cloudflare Workers AI boş yanıt döndürdü.");
+    return { ok: true, latencyMs: Date.now() - startedAt, model: chosenModel };
+  } catch (error) {
+    await settleCloudflareBudget(env, reservation, chosenModel, null, false);
+    throw error;
+  }
+}
+
+export async function reserveGroqModelRequest(env, model, nowOverrideMs = Date.now()) {
+  if (!env?.DB) return false;
+  const nowMs = Number(nowOverrideMs);
+  const minuteBucket = Math.floor(nowMs / 60000);
+  const day = new Date(nowMs).toISOString().slice(0, 10);
+  const nowTs = Math.floor(nowMs / 1000);
+  const configuredRpm = Math.max(1, Number(SETTINGS.llm.groq.requestsPerMinutePerModel || 10));
+  const configuredRpd = Math.max(1, Number(SETTINGS.llm.groq.requestsPerDayPerModel || 100));
+  const effectiveAt = Date.parse(SETTINGS.llm.groq.requestLimitsEffectiveAt || "");
+  const enforceLimits = !Number.isFinite(effectiveAt) || nowMs >= effectiveAt;
+  // 14 Aralık 2026 UTC öncesinde yeni ücretsiz katman sınırlarını erken uygulama;
+  // sayaçlar yine tutulur, belirlenen tarihten itibaren atomik sınırlar devreye girer.
+  const rpm = enforceLimits ? configuredRpm : 2147483647;
+  const rpd = enforceLimits ? configuredRpd : 2147483647;
+  try {
+    const result = await env.DB.prepare(`
+      INSERT INTO groq_model_usage (model, minute_bucket, minute_count, day_utc, day_count, updated_at)
+      VALUES (?, ?, 1, ?, 1, ?)
+      ON CONFLICT(model) DO UPDATE SET
+        minute_count=CASE WHEN groq_model_usage.minute_bucket=excluded.minute_bucket THEN groq_model_usage.minute_count+1 ELSE 1 END,
+        minute_bucket=excluded.minute_bucket,
+        day_count=CASE WHEN groq_model_usage.day_utc=excluded.day_utc THEN groq_model_usage.day_count+1 ELSE 1 END,
+        day_utc=excluded.day_utc,
+        updated_at=excluded.updated_at
+      WHERE (CASE WHEN groq_model_usage.minute_bucket=excluded.minute_bucket THEN groq_model_usage.minute_count ELSE 0 END) < ?
+        AND (CASE WHEN groq_model_usage.day_utc=excluded.day_utc THEN groq_model_usage.day_count ELSE 0 END) < ?
+    `).bind(model, minuteBucket, day, nowTs, rpm, rpd).run();
+    return Number(result?.meta?.changes || 0) > 0;
+  } catch (error) {
+    console.warn("[groq-request-budget] ortak model sayacı okunamadı; istek güvenli biçimde atlandı:", error?.message || error);
+    return false;
+  }
+}
+
+async function callGroqModel(env, key, model, prompt, maxOutputTokens, useSearch, outerSignal, beforeRequest) {
+  if (!useSearch) {
+    if (beforeRequest) await beforeRequest();
+    return callGroq(env, key, model, prompt, maxOutputTokens, false, outerSignal);
+  }
+  try {
+    if (beforeRequest) await beforeRequest();
     return await callGroq(env, key, model, prompt, maxOutputTokens, true, outerSignal);
   } catch (e) {
     if (outerSignal?.aborted || e?.name === "AbortError") throw makeAbortError();
+    if (e?.budgetBlocked) throw e;
     console.warn(`groq: search başarısız, no-search denenecek — ${String(e.message || e).slice(0, 120)}`);
+    if (beforeRequest) await beforeRequest();
     return await callGroq(env, key, model, prompt, maxOutputTokens, false, outerSignal);
   }
 }
@@ -454,17 +677,19 @@ async function _callLLMWithFallbackInner(env, prompt, maxOutputTokens, useSearch
   const totalBudgetMs = context.timeoutMs ? Math.min(context.timeoutMs, LLM_DEADLINE_MS) : LLM_DEADLINE_MS;
   const startTs = Date.now();
   const geminiDeadline = startTs + Math.floor(totalBudgetMs * GEMINI_BUDGET_RATIO);
+  const cloudflareDeadline = startTs + Math.floor(totalBudgetMs * Math.min(0.95, GEMINI_BUDGET_RATIO + CLOUDFLARE_BUDGET_RATIO));
   const totalDeadline = startTs + totalBudgetMs;
   const errors = [];
   const promptLen = estimateTokens(prompt);
   const dead = await loadDeadKeys(env);
   const nowSec = () => Math.floor(Date.now() / 1000);
-  const maxAttempts = Math.max(1, Math.min(context.maxAttempts ?? 4, 6));
-  const geminiMaxAttempts = Math.max(1, maxAttempts - 1);
+  const maxAttempts = Math.max(1, Math.min(context.maxAttempts ?? 6, 6));
+  const geminiMaxAttempts = Math.max(1, Math.floor(maxAttempts / 2));
+  const cloudflareMaxAttempts = Math.max(1, Math.floor(maxAttempts / 3));
   let attempts = 0;
 
   // === Gemini döngüsü ===
-  const geminiKeys = [env.GEMINI_API_KEY_1, env.GEMINI_API_KEY_2, env.GEMINI_API_KEY_3]
+  const geminiKeys = [env.GEMINI_API_KEY_1, env.GEMINI_API_KEY_2, env.GEMINI_API_KEY_3, env.GEMINI_API_KEY_4]
     .map((k, i) => ({ key: k, index: i + 1 }))
     .filter(x => x.key);
   const rotatedG = rotateKeys(geminiKeys, geminiRR++);
@@ -543,7 +768,64 @@ async function _callLLMWithFallbackInner(env, prompt, maxOutputTokens, useSearch
     }
   }
 
-  // === Groq döngüsü ===
+  // === Cloudflare Workers AI döngüsü (Gemini'den sonra, Groq'tan önce) ===
+  const cloudflareConfigured = !!(env.CFWAI_API_KEY_1 && env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_GATEWAY_ID);
+  if (cloudflareConfigured && !useSearch && Date.now() < cloudflareDeadline && attempts < maxAttempts) {
+    const cloudflareModels = buildCloudflareChain(env);
+    const orderedCloudflare = [...cloudflareModels].sort((a, b) => {
+      const ai = cloudflareModels.indexOf(a), bi = cloudflareModels.indexOf(b);
+      return ai - bi;
+    });
+    let cfAttempts = 0;
+    cloudflareModelsLoop: for (const model of orderedCloudflare) {
+      if (isProviderModelDead(dead, "cloudflare", model, 1)) continue;
+      if (cfAttempts >= cloudflareMaxAttempts || attempts >= maxAttempts || Date.now() > cloudflareDeadline) break;
+      const reservation = await reserveCloudflareBudget(env, model, prompt, maxOutputTokens, context.priority || "normal").catch(error => {
+        console.warn("[cloudflare-ai-budget]", error?.message || error);
+        return null;
+      });
+      if (!reservation) {
+        errors.push(`cloudflare ${model}: günlük Neuron bütçesi ayrılan görev payı için yetersiz veya sayaç kullanılamıyor`);
+        continue;
+      }
+      throwIfAborted(outerSignal);
+      attempts++; cfAttempts++;
+      const started = Date.now();
+      const wasFallback = attempts > 1;
+      try {
+        const result = await callCloudflareModel(env, model, prompt, maxOutputTokens, outerSignal);
+        await settleCloudflareBudget(env, reservation, model, result.usage, true, result.text);
+        logLlmCall(env, "cloudflare", model, 1, true, Date.now() - started, null, {
+          ...context,
+          inputTokens: result.promptTokens ?? estimateTokens(prompt),
+          outputTokens: result.outputTokens ?? estimateTokens(result.text),
+          wasFallback, fromCache: false, httpStatus: 200, retryCount: attempts - 1
+        });
+        return result.text;
+      } catch (error) {
+        await settleCloudflareBudget(env, reservation, model, null, false);
+        if (outerSignal?.aborted || error?.name === "AbortError") throw makeAbortError();
+        const msg = String(error?.message || error);
+        const cls = classifyError(msg);
+        logLlmCall(env, "cloudflare", model, 1, false, Date.now() - started, msg.slice(0, 200), {
+          ...context, inputTokens: estimateTokens(prompt), outputTokens: null,
+          wasFallback, fromCache: false, httpStatus: error?.status ?? null, retryCount: attempts - 1
+        });
+        errors.push(`cloudflare ${model}: ${msg.slice(0, 140)}`);
+        if (cls.type === "ratelimit-daily") {
+          const tomorrow = new Date(); tomorrow.setUTCHours(0, 0, 0, 0); tomorrow.setUTCDate(tomorrow.getUTCDate() + 1);
+          await markDeadKey(env, "cloudflare", 1, Math.floor(tomorrow.getTime() / 1000) + 3600, msg.slice(0, 200), "");
+          break cloudflareModelsLoop;
+        } else if (cls.type === "ratelimit-minute" || cls.type === "ratelimit") {
+          await markDeadKey(env, "cloudflare", 1, nowSec() + (error?.retryAfterMs ? Math.ceil(error.retryAfterMs / 1000) : 60), msg.slice(0, 200), model);
+        } else if (cls.cooldown) {
+          await markDeadKey(env, "cloudflare", 1, nowSec() + cls.cooldown, msg.slice(0, 200), model);
+        }
+      }
+    }
+  }
+
+  // === Groq döngüsü (son seçenek; ücretsiz RPD/RPM sınırları nedeniyle düşük öncelik) ===
   const groqKeys = [env.GROQ_API_KEY_1, env.GROQ_API_KEY_2, env.GROQ_API_KEY_3]
     .map((k, i) => ({ key: k, index: i + 1 }))
     .filter(x => x.key);
@@ -562,8 +844,12 @@ async function _callLLMWithFallbackInner(env, prompt, maxOutputTokens, useSearch
         attempts++;
         const start = Date.now();
         const wasFallback = attempts > 1;
+        const beforeGroqRequest = async () => {
+          const allowed = await reserveGroqModelRequest(env, model);
+          if (!allowed) throw Object.assign(new Error(`Groq ${model} model başına istek kotası dolu (dakikada ${SETTINGS.llm.groq.requestsPerMinutePerModel}, günde ${SETTINGS.llm.groq.requestsPerDayPerModel}).`), { budgetBlocked: true, status: 429 });
+        };
         try {
-          const result = await callGroqModel(env, key, model, prompt, maxOutputTokens, useSearch, outerSignal);
+          const result = await callGroqModel(env, key, model, prompt, maxOutputTokens, useSearch, outerSignal, beforeGroqRequest);
           const respTokens = result.outputTokens ?? estimateTokens(result.text);
           const promptTokens = result.promptTokens ?? estimateTokens(prompt);
           logLlmCall(env, "groq", model, index, true, Date.now() - start, null, {
@@ -579,6 +865,10 @@ async function _callLLMWithFallbackInner(env, prompt, maxOutputTokens, useSearch
         } catch (e) {
           if (outerSignal?.aborted || e?.name === "AbortError") throw makeAbortError();
           const msg = String(e.message || e);
+          if (e?.budgetBlocked) {
+            errors.push(`groq ${model}: model başına istek kotası dolu; sonraki modele geçiliyor`);
+            break;
+          }
           const cls = classifyError(msg);
           logLlmCall(env, "groq", model, index, false, Date.now() - start, msg.slice(0, 200), {
             ...context,
@@ -609,7 +899,7 @@ async function _callLLMWithFallbackInner(env, prompt, maxOutputTokens, useSearch
   }
 
   const totalMs = Date.now() - startTs;
-  throw new Error(`LLM tüm modellerde başarısız (${totalMs}ms, Gemini=${Math.floor(totalBudgetMs * GEMINI_BUDGET_RATIO)}ms, Groq=${Math.floor(totalBudgetMs * (1 - GEMINI_BUDGET_RATIO))}ms): ${errors.join(" | ")}`);
+  throw new Error(`LLM tüm sağlayıcılarda başarısız (${totalMs}ms, Gemini=${Math.floor(totalBudgetMs * GEMINI_BUDGET_RATIO)}ms, Cloudflare=${Math.floor(totalBudgetMs * CLOUDFLARE_BUDGET_RATIO)}ms, Groq=kalan süre): ${errors.join(" | ")}`);
 }
 
 export async function getPromptTemplate(env, key) {

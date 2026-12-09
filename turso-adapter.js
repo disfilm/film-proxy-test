@@ -2,6 +2,6 @@
 import { createClient } from "@libsql/client/web";
 import { createTursoAdapterWithClient } from "./turso-adapter-core.js";
 
-export function createTursoAdapter(env, useTest = false) {
-  return createTursoAdapterWithClient(env, useTest, createClient);
+export function createTursoAdapter(env, useTest = false, options = {}) {
+  return createTursoAdapterWithClient(env, useTest, createClient, options);
 }
