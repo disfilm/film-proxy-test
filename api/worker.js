@@ -58,6 +58,22 @@ function sendJson(res, status, payload, extra = {}) {
   res.end(body);
 }
 
+function logD1WriteMetrics(env, outcome = "completed") {
+  const metrics = env?.D1_WRITE_METRICS;
+  if (!metrics || !Number(metrics.apiRequests || 0)) return;
+  console.info("[d1-write-metrics]", JSON.stringify({
+    outcome,
+    scope: "single-vercel-request",
+    rowsWritten: Number(metrics.rowsWritten || 0),
+    exactRowsWritten: Number(metrics.exactRowsWritten || 0),
+    estimatedRowsWritten: Number(metrics.estimatedRowsWritten || 0),
+    writeStatements: Number(metrics.writeStatements || 0),
+    apiRequests: Number(metrics.apiRequests || 0),
+    byOperation: metrics.byOperation || { insert: 0, update: 0, delete: 0, other: 0 },
+    quotaScope: "Bu değer yalnızca bu Vercel isteğinin D1 yazmalarını kapsar; Cloudflare hesabının günlük toplamı değildir."
+  }));
+}
+
 async function serveThumbnail(req, res, url) {
   const cors = corsFor(req);
 
@@ -276,6 +292,7 @@ async function readBody(req) {
 }
 
 export default async function handler(req, res) {
+  let requestEnv = null;
   try {
     const incoming = new URL(
       req.url || "/",
@@ -367,6 +384,19 @@ export default async function handler(req, res) {
       IS_TEST_ENV: "true",
       DB_ARCHITECTURE_MODE: String(process.env.DB_ARCHITECTURE_MODE || "dual").toLowerCase()
     };
+    requestEnv = env;
+    if (env.DB_ARCHITECTURE_MODE === "dual") {
+      // D1 API yanıtlarındaki rows_written değerlerini bu istek boyunca bellekte topla.
+      // Kota takibi için D1'e ek bir kayıt veya yazma yapılmaz.
+      env.D1_WRITE_METRICS = {
+        rowsWritten: 0,
+        exactRowsWritten: 0,
+        estimatedRowsWritten: 0,
+        writeStatements: 0,
+        apiRequests: 0,
+        byOperation: { insert: 0, update: 0, delete: 0, other: 0 }
+      };
+    }
 
     if (env.DB_ARCHITECTURE_MODE === "turso") {
       try {
@@ -419,6 +449,7 @@ export default async function handler(req, res) {
     });
 
     if (!response.body) {
+      logD1WriteMetrics(env);
       return res.end();
     }
 
@@ -436,8 +467,10 @@ export default async function handler(req, res) {
       }
     }
 
+    logD1WriteMetrics(env);
     res.end();
   } catch (error) {
+    logD1WriteMetrics(requestEnv, "error");
     console.error(
       "[vercel-handler]",
       error?.stack || error
