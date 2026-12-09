@@ -22,8 +22,6 @@ function normalizeResult(payload, label = "D1 sorgusu") {
     meta: {
       ...(item.meta || {}),
       changes: Number(item.meta?.changes ?? item.meta?.rows_written ?? 0),
-      rows_written: Number(item.meta?.rows_written ?? item.meta?.changes ?? 0),
-      rows_written_exact: item.meta?.rows_written != null,
       duration: Number(item.meta?.duration ?? 0),
       last_row_id: item.meta?.last_row_id ?? null
     }
