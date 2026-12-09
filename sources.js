@@ -50,6 +50,22 @@ function markKeyDead(provider, index, durationMs) {
 // Atomik rezervasyon: D1 uygulama veritabanını kullanan ayrı Vercel örnekleri
 // aynı sağlayıcı anahtarının dakika/gün sayaçlarını ve cooldown durumunu paylaşır.
 const providerKeyStateCfg = SETTINGS.sources.providerKeyState;
+let providerKeyStateWriteBlockedDay = null;
+function isD1DailyWriteLimitError(error) {
+  const message = String(error?.message || error || "");
+  return /daily row write limit|exceeded D1.{0,80}free tier|free tier.{0,120}daily row write limit/i.test(message);
+}
+function providerKeyStateWritesBlocked() {
+  const todayUtc = new Date().toISOString().slice(0, 10);
+  if (providerKeyStateWriteBlockedDay && providerKeyStateWriteBlockedDay !== todayUtc) {
+    providerKeyStateWriteBlockedDay = null;
+  }
+  return providerKeyStateWriteBlockedDay === todayUtc;
+}
+function blockProviderKeyStateWritesForToday(error) {
+  providerKeyStateWriteBlockedDay = new Date().toISOString().slice(0, 10);
+  console.warn("[provider-key-state] D1 günlük yazma kotası dolu; anahtar rotasyonu bu UTC günü bellekten sürdürülecek:", String(error?.message || error).slice(0, 240));
+}
 async function reserveSharedProviderKey(env, provider, index) {
   if (!providerKeyStateCfg?.enabled) return true;
   if (!env?.DB) {
@@ -60,7 +76,10 @@ async function reserveSharedProviderKey(env, provider, index) {
   const minuteBucket = Math.floor(nowSec / 60) * 60;
   const dayUtc = new Date(nowSec * 1000).toISOString().slice(0, 10);
   const limits = providerKeyStateCfg.providers?.[provider] || {};
-  const result = await env.DB.prepare(`
+  if (providerKeyStateWritesBlocked()) return true;
+  let result;
+  try {
+    result = await env.DB.prepare(`
     INSERT INTO provider_key_usage
       (provider,key_index,minute_bucket,minute_count,day_utc,day_count,cooldown_until,last_status,updated_at)
     VALUES(?,?,?,1,?,1,0,NULL,?)
@@ -76,17 +95,28 @@ async function reserveSharedProviderKey(env, provider, index) {
   `).bind(provider, index + 1, minuteBucket, dayUtc, nowSec,
     Number(limits.maxRequestsPerMinutePerKey || 0), Number(limits.maxRequestsPerMinutePerKey || 0),
     Number(limits.maxRequestsPerDayPerKey || 0), Number(limits.maxRequestsPerDayPerKey || 0)).run();
+  } catch (error) {
+    if (!isD1DailyWriteLimitError(error)) throw error;
+    blockProviderKeyStateWritesForToday(error);
+    // Kullanıcı araması TMDB/OMDb yanıtını, yalnızca sayaç yazılamadığı için kaybetmemeli.
+    return true;
+  }
   return Number(result?.meta?.changes ?? result?.rowsAffected ?? 0) > 0;
 }
 async function nextSharedProviderKeyIndex(env, provider, keyCount) {
-  if (providerKeyStateCfg?.enabled && env?.DB) {
-    const row = await env.DB.prepare(`
+  if (providerKeyStateCfg?.enabled && env?.DB && !providerKeyStateWritesBlocked()) {
+    try {
+      const row = await env.DB.prepare(`
       INSERT INTO provider_key_rotation(provider,last_index) VALUES(?,1)
       ON CONFLICT(provider) DO UPDATE SET last_index=CASE WHEN provider_key_rotation.last_index>=? THEN 1 ELSE provider_key_rotation.last_index+1 END
       RETURNING last_index
     `).bind(provider, keyCount).first();
-    const index = Number(row?.last_index || 0) - 1;
-    return index >= 0 && index < keyCount ? index : null;
+      const index = Number(row?.last_index || 0) - 1;
+      return index >= 0 && index < keyCount ? index : null;
+    } catch (error) {
+      if (!isD1DailyWriteLimitError(error)) throw error;
+      blockProviderKeyStateWritesForToday(error);
+    }
   }
   const rot = keyRot[provider];
   const index = rot.current % keyCount;
@@ -109,9 +139,14 @@ async function pickSharedProviderKey(env, provider) {
 async function markSharedProviderKeyDead(env, provider, index, durationMs, status = null) {
   const until = Date.now() + Math.max(1000, Number(durationMs) || 1000);
   markKeyDead(provider, index, until - Date.now());
-  if (!env?.DB || !providerKeyStateCfg?.enabled) return;
-  await env.DB.prepare(`UPDATE provider_key_usage SET cooldown_until=MAX(cooldown_until,?),last_status=?,updated_at=? WHERE provider=? AND key_index=?`)
-    .bind(Math.ceil(until / 1000), status, Math.floor(Date.now() / 1000), provider, index + 1).run();
+  if (!env?.DB || !providerKeyStateCfg?.enabled || providerKeyStateWritesBlocked()) return;
+  try {
+    await env.DB.prepare(`UPDATE provider_key_usage SET cooldown_until=MAX(cooldown_until,?),last_status=?,updated_at=? WHERE provider=? AND key_index=?`)
+      .bind(Math.ceil(until / 1000), status, Math.floor(Date.now() / 1000), provider, index + 1).run();
+  } catch (error) {
+    if (!isD1DailyWriteLimitError(error)) throw error;
+    blockProviderKeyStateWritesForToday(error);
+  }
 }
 function isRetryableProviderError(error) {
   return !error?.status || error.status === 408 || error.status === 425 || error.status === 429 || error.status >= 500;
