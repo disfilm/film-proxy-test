@@ -28,6 +28,10 @@ test("server-side remote import UI calls metadata/progress endpoints and does no
   const backend = await readFile(new URL("../admin.js", import.meta.url), "utf8");
   assert.doesNotMatch(backend, /path === \"\/hf-import\/remote\/range\"/);
   assert.match(backend, /\/hf-import\/remote\/import\/step/);
+  assert.match(backend, /\/hf-import\/remote\/import\/stop/);
+  assert.match(backend, /lease_token/);
+  assert.match(backend, /chunkHash/);
+  assert.match(source, /Durdur ve kaydet/);
 });
 
 test("Hugging Face private token is used only by the server-side request helper", () => {

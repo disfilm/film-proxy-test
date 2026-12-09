@@ -11,7 +11,7 @@ test('admin CSV schema is centralized and contains all twelve requested extra co
   const keys = new Set(fields.map(field => field.key));
   for (const key of ['original_language','spoken_languages','writers','cast_names','overview','keywords','production_companies','budget','revenue','adult','poster_path','backdrop_path']) assert.ok(keys.has(key), key);
   assert.equal(SETTINGS.csvImport.admin.maxChunkRows, 10000);
-  assert.equal(SETTINGS.csvImport.admin.maxTotalRows, Number.MAX_SAFE_INTEGER);
+  assert.equal(SETTINGS.csvImport.admin.maxTotalRows, undefined);
 });
 
 test('header validator accepts exact configured names only and separates unknown/missing', () => {
@@ -66,13 +66,33 @@ test('blank and invalid CSV fields are omitted so they cannot erase trusted valu
   assert.deepEqual(row._raw_csv, { revenue: '500' });
 });
 
+test('invalid CSV values produce a safe, actionable field-error record', () => {
+  const row = normalizeAdminCsvRow({ _raw_csv: { budget: 'not-a-number' } });
+  assert.equal(row._csv_errors.length, 1);
+  assert.deepEqual(row._csv_errors[0], {
+    field: 'budget', header: 'budget', reason: 'invalid_value', expectedType: 'number',
+    safeValue: 'not-a-number', action: 'preserved_existing'
+  });
+});
+
+test('field-error endpoint maps chunk offsets to CSV row numbers and UI renders detail report', async () => {
+  const backend = await readFile(new URL('../admin.js', import.meta.url), 'utf8');
+  const ui = await readFile(frontend, 'utf8');
+  assert.match(backend, /\/hf-import\/file\/errors/);
+  assert.match(backend, /rowNumber: Number\(chunk\.start_row \|\| 0\) \+ Number\(error\.rowOffset \|\| 0\) \+ 2/);
+  assert.match(backend, /csvColumn: String\(error\.header/);
+  assert.match(backend, /mappedField: String\(error\.field/);
+  assert.match(ui, /Ayrıntılı alan hata raporu/);
+  assert.match(ui, /Güvenli değer/);
+});
+
 test('global CSV upsert merges JSON and does not write blank raw fields', async () => {
   const calls = [];
   const db = {
     prepare(sql) { return { bind(...args) { return { sql, args }; } }; },
     async batch(statements) { calls.push(...statements); }
   };
-  await _upsertGlobalRows({ DB: db }, [{
+  await _upsertGlobalRows({ DB: db, DB_ARCHITECTURE_MODE: "turso" }, [{
     imdb_id: 'tt1234567', title_original: 'Example', year: '2020',
     overview: '', budget: 'invalid', _raw_csv: { overview: '', budget: 'invalid', adult: 'FALSE', keywords: 'virtual reality, time travel' }
   }], 'test.csv', 'rev1');
@@ -83,6 +103,14 @@ test('global CSV upsert merges JSON and does not write blank raw fields', async 
   assert.equal(Object.hasOwn(payload._raw_csv, 'overview'), false);
   assert.equal(payload.adult, false);
   assert.deepEqual(payload.keywords, ['virtual reality','time travel']);
+});
+
+test('global CSV archive upsert is paused in D1/Turso read-only mode', async () => {
+  const db = { prepare() { throw new Error("DB write must not be reached"); } };
+  await assert.rejects(
+    _upsertGlobalRows({ DB: db, DB_ARCHITECTURE_MODE: "dual" }, [{ imdb_id: "tt1234567" }], "test.csv", "rev1"),
+    /salt okunur.*CSV arşiv aktarımı duraklatıldı/
+  );
 });
 
 test('legacy chunk import rejects missing total chunk count rather than creating 0/? jobs', async () => {
