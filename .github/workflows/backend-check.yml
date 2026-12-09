@@ -126,3 +126,8 @@ jobs:
         env:
           DISFILM_FRONTEND_DIR: frontend
         run: npm run test:regressions
+
+      - name: Run D1 / Turso bridge regression tests
+        env:
+          DISFILM_FRONTEND_DIR: frontend
+        run: npm run test:d1-bridge

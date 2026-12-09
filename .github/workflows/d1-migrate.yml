@@ -1,28 +1,49 @@
-
-# LEGACY / DISABLED
-# Film Keşif Motoru'nun güncel veritabanı Turso'dur.
-# Bu workflow eski Cloudflare D1 veritabanına migration uyguluyordu.
-# Yanlışlıkla çalıştırılarak canlı şemayı değiştirmemesi için job devre dışıdır.
-# Turso migration işlemleri için turso-migrate.yml kullanılmalıdır.
-
-name: Legacy D1 Migrations (Disabled)
+name: D1 Migration
 
 on:
   workflow_dispatch:
     inputs:
-      acknowledgement:
-        description: "Bu eski D1 workflow'u devre dışıdır; Turso için turso-migrate.yml kullanın."
-        required: false
-        type: boolean
+      phase:
+        description: "Migration aşaması"
+        required: true
+        default: core
+        type: choice
+        options:
+          - core
+          - schema
+          - features
+      apply:
+        description: "D1 üzerinde seçilen migration aşamasını gerçekten uygula"
+        required: true
         default: false
+        type: boolean
 
 permissions:
   contents: read
 
+concurrency:
+  group: disfilm-d1-migrations
+  cancel-in-progress: false
+
 jobs:
-  blocked:
-    if: ${{ false }}
+  migrate:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - name: D1 migration is disabled
-        run: echo "D1 migration disabled. Use the Turso Migration workflow."
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: main
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check / apply selected D1 migration phase
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
+          CLOUDFLARE_D1_API_TOKEN: ${{ secrets.CLOUDFLARE_D1_API_TOKEN }}
+          D1_MIGRATION_PHASE: ${{ inputs.phase }}
+          APPLY_D1_MIGRATIONS: ${{ inputs.apply }}
+        run: node scripts/d1-migrate.mjs

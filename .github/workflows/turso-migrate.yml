@@ -5,7 +5,12 @@ on:
     inputs:
       apply:
         description: "Gerçek SQL uygulamasını başlat"
-        required: false
+        required: true
+        default: false
+        type: boolean
+      allow_turso_writes:
+        description: "Turso'nun salt okunur dönemi sona erdi ve yazma/migration izni açıkça onaylandı"
+        required: true
         default: false
         type: boolean
 
@@ -24,12 +29,12 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v6
         with:
           ref: main
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v4
         with:
           node-version: 24
           package-manager-cache: false
@@ -42,4 +47,5 @@ jobs:
           TEST_TURSO_DATABASE_URL: ${{ secrets.TEST_TURSO_DATABASE_URL }}
           TEST_TURSO_AUTH_TOKEN: ${{ secrets.TEST_TURSO_AUTH_TOKEN }}
           APPLY_MIGRATIONS: ${{ inputs.apply }}
+          ALLOW_TURSO_WRITES: ${{ inputs.allow_turso_writes }}
         run: node scripts/turso-migrate.mjs
