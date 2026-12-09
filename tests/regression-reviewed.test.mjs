@@ -8,7 +8,7 @@ import { enrichCustomStreaming } from '../enrich.js';
 import { fetchSubtitleDensity } from '../sources.js';
 
 const root = new URL('../', import.meta.url);
-const frontendRoot = resolve(process.env.DISFILM_FRONTEND_DIR || '../disfilm.github.io-main');
+const frontendRoot = resolve(process.env.DISFILM_FRONTEND_DIR || '../disfilm.github.io');
 const readFrontend = (file) => readFile(resolve(frontendRoot, file), 'utf8');
 
 test('yetişkin filtresi Var/Yok kesin ve nötr durum kısıtsız', () => {
