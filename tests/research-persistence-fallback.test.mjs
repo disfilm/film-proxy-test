@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { persistWithoutStopping } from '../research.js';
+import { persistWithoutStopping, getPersistenceStatus } from '../research.js';
 
 const backend = new URL('../research.js', import.meta.url);
 
@@ -44,12 +44,21 @@ test('research and details write paths use non-blocking persistence wrappers', a
   assert.match(details, /safePutFieldRows\(env, movieId, \["streaming_custom_results"\]/);
   assert.match(details, /safePutProfileRow\(/);
   assert.doesNotMatch(details, /await put(?:FieldRows|ProfileRow)\(/);
-  assert.match(details, /merged\._persistence_status = persistenceErrors\.length \? "not_saved" : persistenceState\.attempted \? "saved" : "not_needed"/);
+  assert.match(details, /merged\._persistence_status = getPersistenceStatus\(persistenceState, persistenceErrors\)/);
 });
 
 test('SSE final payload carries in-memory movie data and persistence diagnostics', async () => {
   const source = await readFile(backend, 'utf8');
   assert.match(source, /send\(\{ type: "done", movies: results, persistence:/);
   assert.match(source, /result\._persistence_errors = persistenceErrors\.length \? persistenceErrors\.slice\(\) : null/);
-  assert.match(source, /result\._persistence_status = persistenceErrors\.length \? "not_saved"/);
+  assert.match(source, /result\._persistence_status = getPersistenceStatus\(persistenceState, persistenceErrors\)/);
 });
+
+
+test('persistence status distinguishes full, partial, and failed saves', () => {
+  assert.equal(getPersistenceStatus({ attempted: 0, succeeded: 0 }, []), "not_needed");
+  assert.equal(getPersistenceStatus({ attempted: 2, succeeded: 2 }, []), "saved");
+  assert.equal(getPersistenceStatus({ attempted: 2, succeeded: 1 }, [{ operation: "profile-row" }]), "partial");
+  assert.equal(getPersistenceStatus({ attempted: 2, succeeded: 0 }, [{ operation: "field-rows" }]), "not_saved");
+});
+
