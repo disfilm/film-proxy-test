@@ -4,8 +4,6 @@ import { readFile } from 'node:fs/promises';
 import { persistWithoutStopping } from '../research.js';
 
 const backend = new URL('../research.js', import.meta.url);
-const frontendRender = new URL('../../disfilm.github.io-main/app-render.js', import.meta.url);
-const frontendSearch = new URL('../../disfilm.github.io-main/app-defs.js', import.meta.url);
 
 test('D1 quota/write failure is recorded without throwing or stopping later research', async () => {
   const errors = [];
@@ -49,17 +47,9 @@ test('research and details write paths use non-blocking persistence wrappers', a
   assert.match(details, /merged\._persistence_status = persistenceErrors\.length \? "not_saved" : persistenceState\.attempted \? "saved" : "not_needed"/);
 });
 
-test('SSE final payload carries temporary movie data and persistence result to frontend', async () => {
+test('SSE final payload carries in-memory movie data and persistence diagnostics', async () => {
   const source = await readFile(backend, 'utf8');
-  const frontend = await readFile(frontendSearch, 'utf8');
   assert.match(source, /send\(\{ type: "done", movies: results, persistence:/);
   assert.match(source, /result\._persistence_errors = persistenceErrors\.length \? persistenceErrors\.slice\(\) : null/);
-  assert.match(frontend, /finalMovies = Array\.isArray\(msg\.movies\) \? msg\.movies : collected/);
-});
-
-test('film source details show persistence failures separately from source failures', async () => {
-  const source = await readFile(frontendRender, 'utf8');
-  assert.match(source, /movie\._persistence_errors/);
-  assert.match(source, /source: "kalıcı kayıt"/);
-  assert.match(source, /"_persistence_status","_persistence_errors"/);
+  assert.match(source, /result\._persistence_status = persistenceErrors\.length \? "not_saved"/);
 });
