@@ -93,3 +93,41 @@ test("D1 REST adapter retries a 429 once using Retry-After", async () => {
     globalThis.fetch = originalFetch;
   }
 });
+
+test("D1 REST adapter accumulates per-request rows_written without a database counter write", async () => {
+  const originalFetch = globalThis.fetch;
+  const metrics = { rowsWritten: 0, exactRowsWritten: 0, estimatedRowsWritten: 0, writeStatements: 0, apiRequests: 0, byOperation: { insert: 0, update: 0, delete: 0, other: 0 } };
+  globalThis.fetch = async (_url, options) => {
+    const body = JSON.parse(options.body);
+    assert.equal(body.batch.length, 3);
+    return new Response(JSON.stringify({
+      success: true,
+      result: [
+        { success: true, results: [], meta: { rows_written: 2, changes: 2 } },
+        { success: true, results: [], meta: { rows_written: 3, changes: 3 } },
+        { success: true, results: [], meta: { rows_written: 0, changes: 0 } }
+      ]
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  try {
+    const db = createD1RestAdapter({
+      CLOUDFLARE_ACCOUNT_ID: "account",
+      CLOUDFLARE_D1_DATABASE_ID: "database",
+      CLOUDFLARE_D1_API_TOKEN: "secret",
+      D1_WRITE_METRICS: metrics
+    });
+    await db.batch([
+      { sql: "INSERT INTO movie_profiles(movie_id) VALUES (?)", args: ["1"] },
+      { sql: "UPDATE movie_profiles SET title=? WHERE movie_id=?", args: ["x", "1"] },
+      { sql: "DELETE FROM movie_profiles WHERE movie_id=?", args: ["missing"] }
+    ]);
+    assert.equal(metrics.rowsWritten, 5);
+    assert.equal(metrics.exactRowsWritten, 5);
+    assert.equal(metrics.estimatedRowsWritten, 0);
+    assert.equal(metrics.writeStatements, 2);
+    assert.equal(metrics.apiRequests, 1);
+    assert.deepEqual(metrics.byOperation, { insert: 2, update: 3, delete: 0, other: 0 });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
