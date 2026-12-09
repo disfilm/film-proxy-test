@@ -4,6 +4,20 @@ const CFG = SETTINGS.mdblist;
 const now = () => Math.floor(Date.now()/1000);
 const keyNames = ["MDBL_API_KEY_1","MDBL_API_KEY_2","MDBL_API_KEY_3"];
 const mem = new Map();
+let stateWritesBlockedDay = null;
+function stateWritesBlocked() {
+  const today = new Date().toISOString().slice(0, 10);
+  if (stateWritesBlockedDay && stateWritesBlockedDay !== today) stateWritesBlockedDay = null;
+  return stateWritesBlockedDay === today;
+}
+function isDatabaseWriteUnavailable(error) {
+  const message = String(error?.message || error || "");
+  return /daily row write limit|exceeded D1.{0,80}free tier|free tier.{0,120}daily row write limit|SQLITE_READONLY|database is read.only|read.only database|write quota|quota exceeded|permission denied/i.test(message);
+}
+function blockStateWrites(error) {
+  stateWritesBlockedDay = new Date().toISOString().slice(0, 10);
+  console.warn("[mdblist] D1/Turso durum yazımı bu UTC günü bellekten sürdürülecek:", String(error?.message || error).slice(0, 240));
+}
 const num = v => { if (v == null || v === "" || v === "N/A") return null; const n=Number(String(v).replace(/[^\d.-]/g,"")); return Number.isFinite(n)?n:null; };
 const clean = v => v == null || v === "" || v === "N/A" ? null : v;
 const boolOrNull = v => {
@@ -76,7 +90,8 @@ async function writeState(env, state) {
 async function reserveAccount(env, accountNo, key) {
   const ts = now();
   const date = new Date().toISOString().slice(0, 10);
-  if (env.DB) {
+  if (env.DB && !stateWritesBlocked()) {
+    try {
     const result = await env.DB.prepare(`
       INSERT INTO mdblist_account_state(account_no,cooldown_until,daily_count,daily_date,window_count,window_started_at,last_status,updated_at)
       VALUES(?,0,1,?,1,?,NULL,?)
@@ -94,6 +109,10 @@ async function reserveAccount(env, accountNo, key) {
     `).bind(accountNo, date, ts, ts, CFG.shortWindowSeconds, CFG.shortWindowSeconds, CFG.dailySoftLimit, CFG.shortWindowSeconds, CFG.shortWindowSoftLimit).run();
     if (Number(result?.meta?.changes || 0) < 1) return false;
     return true;
+    } catch (error) {
+      if (!isDatabaseWriteUnavailable(error)) throw error;
+      blockStateWrites(error);
+    }
   }
   const old = mem.get(accountNo) || { account_no: accountNo, cooldown_until: 0, daily_count: 0, daily_date: date, window_count: 0, window_started_at: ts };
   if (old.daily_date !== date) { old.daily_date = date; old.daily_count = 0; }

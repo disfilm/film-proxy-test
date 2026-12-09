@@ -1420,9 +1420,14 @@ export async function handleImages(env, url, signal) {
     && identityMatches && !previousHadErrors
     && now - Number(meta.checked_at || 0) < VISUAL_SAMPLE_CACHE_TTL_SECONDS;
   if (cacheValid) {
-    const stored = await loadStoredVisualSamples(env, id);
-    return { images: stored, counts: { ...cachedCounts, stored: stored.length }, imdbId: imdbId || null,
-      analysisStatus: stored[0]?.analysis_status || "pending", sourcePolicyVersion: VISUAL_SAMPLE_POLICY_VERSION, cached: true };
+    try {
+      const stored = await loadStoredVisualSamples(env, id);
+      if (stored.length) return { images: stored, counts: { ...cachedCounts, stored: stored.length }, imdbId: imdbId || null,
+        analysisStatus: stored[0]?.analysis_status || "pending", sourcePolicyVersion: VISUAL_SAMPLE_POLICY_VERSION, cached: true };
+    } catch (error) {
+      // Cache okuması başarısız olsa bile kaynaklardan yeni görseller alınabilir.
+      console.warn("[visual-samples] cache okunamadı; canlı kaynaklara geçiliyor:", error.message);
+    }
   }
 
   // Dört kaynak da her yenilemede sorgulanır. Böylece bir kaynağın tek başına
@@ -1471,14 +1476,25 @@ export async function handleImages(env, url, signal) {
   counts.refreshRequested = forceRefresh;
 
   // Yeni kaynaklar hiç sonuç vermediyse önceki geçerli galeri setini silme.
-  if (selected.length) await saveVisualSamples(env, id, selected);
-  // Hatalı/eksik taramayı da kaydet; cache kontrolü sourceErrors varsa yeniden dener.
-  // Böylece önceki başarılı metadata, başarısız yenilemeden sonra eski sonucu gizleyemez.
-  await saveVisualSampleSetMeta(env, id, counts);
+  // Kaynak sonucu önce bellekte hazırlanır; kalıcı kayıt ayrı, best-effort işlemdir.
+  // D1 günlük yazma kotası veya Turso geçici yazma hatası görsellerin UI'ya
+  // dönmesini engellememelidir.
+  let persistenceError = null;
+  if (selected.length) {
+    try { await saveVisualSamples(env, id, selected); }
+    catch (error) { persistenceError = String(error?.message || error).slice(0, 240); console.warn("[visual-samples] görseller geçici gösterilecek; DB kaydı başarısız:", persistenceError); }
+  }
+  // Hatalı/eksik tarama metadatası da yalnızca best-effort kaydedilir.
+  try { await saveVisualSampleSetMeta(env, id, counts); }
+  catch (error) { persistenceError ||= String(error?.message || error).slice(0, 240); }
   let images = selected.map(img => ({ ...img, thumbnailPath: `/image/thumbnail?src=${encodeURIComponent(img.url)}` }));
-  if (!images.length) images = await loadStoredVisualSamples(env, id);
+  if (!images.length) {
+    try { images = await loadStoredVisualSamples(env, id); }
+    catch (error) { console.warn("[visual-samples] önceki görseller okunamadı:", error.message); }
+  }
   return { images, counts, imdbId: imdbId || null,
-    analysisStatus: images[0]?.analysis_status || "pending", sourcePolicyVersion: VISUAL_SAMPLE_POLICY_VERSION, cached: false };
+    analysisStatus: images[0]?.analysis_status || "pending", sourcePolicyVersion: VISUAL_SAMPLE_POLICY_VERSION, cached: false,
+    persistence: { status: persistenceError ? "not_saved" : (selected.length ? "saved" : "not_needed"), error: persistenceError } };
 }
 
 export async function tmdbRoute(env, url, signal) {
