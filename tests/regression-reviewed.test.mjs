@@ -187,3 +187,11 @@ test('özel talimat her iki backend girişinde try kapsamından önce normalize 
   assert.match(source, /handleResearchStream\(env, body, controller, signal\) \{\s*\n\s*const aiInstruction = normalizeAiInstruction\(body\);\s*\n\s*const enc/);
   assert.match(source, /handleMovieDetails\(env, body, signal\) \{[\s\S]{0,300}const aiInstruction = normalizeAiInstruction\(body\);/);
 });
+
+test('yapım ülkeleri türlerden ayrı ikinci meta satırında gösterilir', async () => {
+  const render = await readFrontend('app-render.js');
+  assert.match(render, /const countriesRow = countries \? `<div class="film-meta-line film-meta-line-countries">/);
+  assert.doesNotMatch(render, /topRows\.push\(`<span class="film-countries">/);
+  assert.match(render, /\$\{countriesRow\}/);
+  assert.match(render, /const cardInfo = card\.querySelector\("\.film-info"\); const newInfo = newCard\?\.querySelector\("\.film-info"\)/);
+});
