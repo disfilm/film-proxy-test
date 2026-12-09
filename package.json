@@ -18,6 +18,8 @@
     "test:mdblist": "node --test --test-concurrency=1 tests/mdblist.test.mjs tests/mdblist-patch4.test.mjs",
     "test:providers": "node --test --test-concurrency=1 tests/provider-key-rotation.test.mjs tests/provider-shared-state.test.mjs tests/mdblist-review-quality.test.mjs",
     "test:diagnostics": "node --test tests/runtime-diagnostics.test.mjs",
-    "test:ui-patch": "node --test tests/ui-requested-fixes.test.mjs"
+    "test:ui-patch": "node --test tests/ui-requested-fixes.test.mjs",
+    "migrate:d1": "node scripts/d1-migrate.mjs",
+    "test:d1-bridge": "node --test tests/d1-rest-adapter.test.mjs tests/groq-request-budget.test.mjs tests/d1-architecture-routing.test.mjs tests/sql-splitter.test.mjs tests/d1-migration-phases.test.mjs"
   }
 }
