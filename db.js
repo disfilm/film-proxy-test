@@ -323,7 +323,11 @@ export async function putProfileRow(env, movieId, title, year, data, refreshed =
       year = COALESCE(excluded.year, movie_profiles.year),
       data_json = excluded.data_json,
       updated_at = excluded.updated_at,
-      last_refreshed_at = COALESCE(excluded.last_refreshed_at, movie_profiles.last_refreshed_at)`)
+      last_refreshed_at = COALESCE(excluded.last_refreshed_at, movie_profiles.last_refreshed_at)
+    WHERE COALESCE(excluded.title, movie_profiles.title) IS NOT movie_profiles.title
+       OR COALESCE(excluded.year, movie_profiles.year) IS NOT movie_profiles.year
+       OR excluded.data_json IS NOT movie_profiles.data_json
+       OR (excluded.last_refreshed_at IS NOT NULL AND excluded.last_refreshed_at IS NOT movie_profiles.last_refreshed_at)`)
     .bind(movieId, safeTitle, safeYear, dataJSON, now, now, refreshedAt)
     .run();
 }
@@ -359,7 +363,7 @@ export async function putFieldRows(env, movieId, fields, sourceLookup, confidenc
   const now = Math.floor(Date.now() / 1000);
   const sources = sourceLookup || {};
 
-  const statements = fields.map(field => {
+  const statements = [...new Set(fields)].map(field => {
     if (typeof field !== "string" || !field) {
       throw new TypeError("Every profile field must be a non-empty string.");
     }
@@ -374,7 +378,10 @@ export async function putFieldRows(env, movieId, fields, sourceLookup, confidenc
       ON CONFLICT(movie_id, field) DO UPDATE SET
         source = excluded.source,
         confidence = COALESCE(excluded.confidence, movie_profile_fields.confidence),
-        fetched_at = excluded.fetched_at`)
+        fetched_at = excluded.fetched_at
+      WHERE movie_profile_fields.source IS NOT excluded.source
+         OR (excluded.confidence IS NOT NULL AND movie_profile_fields.confidence IS NOT excluded.confidence)
+         OR movie_profile_fields.fetched_at IS NOT excluded.fetched_at`)
       .bind(movieId, field, sources[field] || "unknown", confidence, now);
   });
 
@@ -527,7 +534,11 @@ export async function putProfileRowsBatch(env, entries, refreshed = false) {
         year = COALESCE(excluded.year, movie_profiles.year),
         data_json = excluded.data_json,
         updated_at = excluded.updated_at,
-        last_refreshed_at = COALESCE(excluded.last_refreshed_at, movie_profiles.last_refreshed_at)`)
+        last_refreshed_at = COALESCE(excluded.last_refreshed_at, movie_profiles.last_refreshed_at)
+      WHERE COALESCE(excluded.title, movie_profiles.title) IS NOT movie_profiles.title
+         OR COALESCE(excluded.year, movie_profiles.year) IS NOT movie_profiles.year
+         OR excluded.data_json IS NOT movie_profiles.data_json
+         OR (excluded.last_refreshed_at IS NOT NULL AND excluded.last_refreshed_at IS NOT movie_profiles.last_refreshed_at)`)
       .bind(entry.movieId, safeTitle, safeYear, dataJSON, now, now, refreshedAt);
   });
 
@@ -544,18 +555,27 @@ export async function putFieldRowsBatch(env, entries) {
 
   const now = Math.floor(Date.now() / 1000);
 
-  const statements = entries.map((entry, index) => {
+  const uniqueEntries = new Map();
+  entries.forEach((entry, index) => {
     if (!entry?.movieId || typeof entry.field !== "string" || !entry.field) {
       throw new TypeError(`Invalid profile field entry at index ${index}.`);
     }
+    // Aynı araştırma grubunda aynı film/alan birden fazla kaynaktan geldiyse
+    // mevcut davranıştaki son kayıt önceliğini koru, tek SQL yazımı üret.
+    uniqueEntries.set(`${entry.movieId}\u0000${entry.field}`, entry);
+  });
 
+  const statements = [...uniqueEntries.values()].map(entry => {
     return db.prepare(`INSERT INTO movie_profile_fields
       (movie_id, field, source, confidence, fetched_at)
       VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(movie_id, field) DO UPDATE SET
         source = excluded.source,
         confidence = COALESCE(excluded.confidence, movie_profile_fields.confidence),
-        fetched_at = excluded.fetched_at`)
+        fetched_at = excluded.fetched_at
+      WHERE movie_profile_fields.source IS NOT excluded.source
+         OR (excluded.confidence IS NOT NULL AND movie_profile_fields.confidence IS NOT excluded.confidence)
+         OR movie_profile_fields.fetched_at IS NOT excluded.fetched_at`)
       .bind(entry.movieId, entry.field, entry.source || "unknown", entry.confidence ?? null, now);
   });
 
@@ -616,7 +636,12 @@ export async function putVerdictsBatch(env, entries, signature) {
           reason = excluded.reason,
           created_at = excluded.created_at,
           schema_version = excluded.schema_version,
-          taxonomy_version = excluded.taxonomy_version`)
+          taxonomy_version = excluded.taxonomy_version
+        WHERE filter_verdicts.verdict IS NOT excluded.verdict
+           OR filter_verdicts.reason IS NOT excluded.reason
+           OR filter_verdicts.created_at IS NOT excluded.created_at
+           OR filter_verdicts.schema_version IS NOT excluded.schema_version
+           OR filter_verdicts.taxonomy_version IS NOT excluded.taxonomy_version`)
         .bind(entry.movieId, signature, entry.verdict, entry.reason || "", now, SCHEMA_VERSION, TAXONOMY_VERSION);
     });
 

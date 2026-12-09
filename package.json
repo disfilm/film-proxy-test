@@ -20,6 +20,6 @@
     "test:diagnostics": "node --test tests/runtime-diagnostics.test.mjs",
     "test:ui-patch": "node --test tests/ui-requested-fixes.test.mjs",
     "migrate:d1": "node scripts/d1-migrate.mjs",
-    "test:d1-bridge": "node --test tests/d1-rest-adapter.test.mjs tests/groq-request-budget.test.mjs tests/d1-architecture-routing.test.mjs tests/sql-splitter.test.mjs tests/d1-migration-phases.test.mjs"
+    "test:d1-bridge": "node --test tests/d1-rest-adapter.test.mjs tests/d1-write-optimization.test.mjs tests/groq-request-budget.test.mjs tests/d1-architecture-routing.test.mjs tests/sql-splitter.test.mjs tests/d1-migration-phases.test.mjs"
   }
 }

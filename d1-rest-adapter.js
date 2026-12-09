@@ -22,6 +22,8 @@ function normalizeResult(payload, label = "D1 sorgusu") {
     meta: {
       ...(item.meta || {}),
       changes: Number(item.meta?.changes ?? item.meta?.rows_written ?? 0),
+      rows_written: Number(item.meta?.rows_written ?? item.meta?.changes ?? 0),
+      rows_written_exact: item.meta?.rows_written != null,
       duration: Number(item.meta?.duration ?? 0),
       last_row_id: item.meta?.last_row_id ?? null
     }
@@ -116,6 +118,39 @@ export function createD1RestAdapter(env) {
     return String(value);
   });
 
+  function recordUsage(body, payload) {
+    const metrics = env.D1_WRITE_METRICS;
+    if (!metrics || typeof metrics !== "object") return;
+
+    const items = Array.isArray(payload?.result)
+      ? payload.result
+      : (payload?.result ? [payload.result] : []);
+    const statements = Array.isArray(body?.batch)
+      ? body.batch
+      : [{ sql: body?.sql || "" }];
+
+    metrics.apiRequests = Number(metrics.apiRequests || 0) + 1;
+    for (let index = 0; index < items.length; index++) {
+      const meta = items[index]?.meta || {};
+      const exact = meta.rows_written != null;
+      const rows = Number(exact ? meta.rows_written : (meta.changes || 0));
+      if (!Number.isFinite(rows) || rows <= 0) continue;
+
+      const sql = String(statements[index]?.sql || statements[0]?.sql || "").trim();
+      const operation = /^\s*(?:INSERT|REPLACE)\b/i.test(sql) ? "insert"
+        : /^\s*UPDATE\b/i.test(sql) ? "update"
+        : /^\s*DELETE\b/i.test(sql) ? "delete"
+        : "other";
+
+      metrics.rowsWritten = Number(metrics.rowsWritten || 0) + rows;
+      metrics.writeStatements = Number(metrics.writeStatements || 0) + 1;
+      metrics.byOperation ||= { insert: 0, update: 0, delete: 0, other: 0 };
+      metrics.byOperation[operation] = Number(metrics.byOperation[operation] || 0) + rows;
+      if (exact) metrics.exactRowsWritten = Number(metrics.exactRowsWritten || 0) + rows;
+      else metrics.estimatedRowsWritten = Number(metrics.estimatedRowsWritten || 0) + rows;
+    }
+  }
+
   async function request(body) {
     let response;
     let text;
@@ -148,6 +183,7 @@ export function createD1RestAdapter(env) {
       error.status = response.status || 502;
       throw error;
     }
+    recordUsage(body, payload);
     return payload;
   }
 
