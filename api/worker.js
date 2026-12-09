@@ -3,6 +3,8 @@ import sharp from "sharp";
 import { waitUntil } from "@vercel/functions";
 import worker from "../index.js";
 import { createHash } from "node:crypto";
+import { createD1RestAdapter } from "../d1-rest-adapter.js";
+import { createTursoAdapter } from "../turso-adapter-node.js";
 
 const MAX_BODY_BYTES = SETTINGS.limits.request.maxBodyBytes;
 const THUMB_MAX_BYTES = SETTINGS.limits.thumbnailMaxBytes;
@@ -362,17 +364,51 @@ export default async function handler(req, res) {
     // Vercel ortam değişkenlerini test Worker ortamına aktar.
     const env = {
       ...process.env,
-      IS_TEST_ENV: "true"
+      IS_TEST_ENV: "true",
+      DB_ARCHITECTURE_MODE: String(process.env.DB_ARCHITECTURE_MODE || "dual").toLowerCase()
     };
 
-console.info("[vercel-env-check]", {
-  processUrlPresent: Boolean(process.env.TEST_TURSO_DATABASE_URL),
-  processTokenPresent: Boolean(process.env.TEST_TURSO_AUTH_TOKEN),
-  adminTokenPresent: Boolean(process.env.ADMIN_TOKEN),
-  forwardedUrlPresent: Boolean(env.TEST_TURSO_DATABASE_URL),
-  forwardedTokenPresent: Boolean(env.TEST_TURSO_AUTH_TOKEN),
-  forwardedAdminTokenPresent: Boolean(env.ADMIN_TOKEN)
-});
+    if (env.DB_ARCHITECTURE_MODE === "turso") {
+      try {
+        env.DB = createTursoAdapter(env, true);
+        env.TURSO_DB = env.DB;
+      } catch (dbError) {
+        env.DB = null;
+        env.TURSO_DB = null;
+        env.DB_INIT_ERROR = String(dbError?.message || dbError).slice(0, 300);
+        console.error("[database-adapter-init]", env.DB_INIT_ERROR);
+      }
+    } else if (env.DB_ARCHITECTURE_MODE === "dual") {
+      // D1 uygulama veritabanı ile salt okunur Turso arşivi bağımsız kurulur.
+      // Arşiv bağlantısındaki hata D1 kullanıcı/kart yazmalarını devre dışı bırakmamalıdır.
+      try { env.DB = createD1RestAdapter(env); }
+      catch (dbError) {
+        env.DB = null;
+        env.DB_INIT_ERROR = String(dbError?.message || dbError).slice(0, 300);
+        console.error("[d1-adapter-init]", env.DB_INIT_ERROR);
+      }
+      try { env.TURSO_DB = createTursoAdapter(env, true, { readOnly: true }); }
+      catch (archiveError) {
+        env.TURSO_DB = null;
+        env.TURSO_INIT_ERROR = String(archiveError?.message || archiveError).slice(0, 300);
+        console.error("[turso-readonly-adapter-init]", env.TURSO_INIT_ERROR);
+      }
+    } else {
+      env.DB = null;
+      env.TURSO_DB = null;
+      env.DB_INIT_ERROR = "DB_ARCHITECTURE_MODE yalnızca 'dual' veya 'turso' olabilir.";
+      console.error("[database-adapter-init]", env.DB_INIT_ERROR);
+    }
+
+    console.info("[vercel-env-check]", {
+      tursoReadCredentialsPresent: Boolean(env.TEST_TURSO_DATABASE_URL && env.TEST_TURSO_AUTH_TOKEN),
+      d1DatabaseIdPresent: Boolean(env.CLOUDFLARE_D1_DATABASE_ID),
+      d1ApiTokenPresent: Boolean(env.CLOUDFLARE_D1_API_TOKEN),
+      dbArchitectureMode: env.DB_ARCHITECTURE_MODE,
+      appDatabaseConnected: Boolean(env.DB),
+      globalArchiveReadDatabaseConnected: Boolean(env.TURSO_DB),
+      adminTokenPresent: Boolean(env.ADMIN_TOKEN)
+    });
 
     const response = await worker.fetch(request, env, ctx);
 
