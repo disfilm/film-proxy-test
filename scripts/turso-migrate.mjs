@@ -3,11 +3,16 @@ import { createClient } from "@libsql/client";
 import { readFile, readdir } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { splitSql } from "./sql-splitter.mjs";
 
 const url = process.env.TEST_TURSO_DATABASE_URL;
 const authToken = process.env.TEST_TURSO_AUTH_TOKEN;
 const apply = process.env.APPLY_MIGRATIONS === "true";
+const allowTursoWrites = process.env.ALLOW_TURSO_WRITES === "true";
 const MIGRATIONS_DIR = "migrations";
+if (apply && !allowTursoWrites) {
+  throw new Error("Turso geçici olarak salt okunur. Migration uygulamak için yalnızca Turso yazma kotası ve geri dönüş planı doğrulandıktan sonra ALLOW_TURSO_WRITES=true açıkça verilmelidir.");
+}
 
 const BASELINE = [
   {
@@ -30,77 +35,6 @@ const client = createClient({ url, authToken });
 
 const hash = value =>
   createHash("sha256").update(value, "utf8").digest("hex");
-
-function splitSql(sql) {
-  const out = [];
-  let start = 0;
-  let quote = null;
-  let lineComment = false;
-  let blockComment = false;
-
-  for (let i = 0; i < sql.length; i++) {
-    const c = sql[i];
-    const n = sql[i + 1];
-
-    if (lineComment) {
-      if (c === "\n") lineComment = false;
-      continue;
-    }
-
-    if (blockComment) {
-      if (c === "*" && n === "/") {
-        blockComment = false;
-        i++;
-      }
-      continue;
-    }
-
-    if (quote) {
-      if (c === quote) {
-        if (n === quote) {
-          i++;
-          continue;
-        }
-        quote = null;
-      } else if (c === "\\" && quote === "'") {
-        i++;
-      }
-      continue;
-    }
-
-    if (c === "-" && n === "-") {
-      lineComment = true;
-      i++;
-      continue;
-    }
-
-    if (c === "/" && n === "*") {
-      blockComment = true;
-      i++;
-      continue;
-    }
-
-    if (c === "'" || c === '"' || c === "`") {
-      quote = c;
-      continue;
-    }
-
-    if (c === ";") {
-      const part = sql.slice(start, i).trim();
-      if (part) out.push(part);
-      start = i + 1;
-    }
-  }
-
-  if (quote || blockComment) {
-    throw new Error("SQL içinde kapanmamış tırnak veya yorum var.");
-  }
-
-  const last = sql.slice(start).trim();
-  if (last) out.push(last);
-
-  return out;
-}
 
 async function tableExists(name) {
   const r = await client.execute({
