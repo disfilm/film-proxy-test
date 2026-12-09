@@ -603,6 +603,15 @@ function outputLanguageInstruction(language) {
   return `\n\nOUTPUT LANGUAGE: Write all human-readable explanations, reasons, summaries, and descriptive text in ${names[language] || names.tr}. Preserve movie titles, proper names, IDs, JSON keys, fixed taxonomy slugs, enum values, and machine-readable identifiers exactly as specified. Do not translate identifiers or alter the required JSON schema.`;
 }
 
+export function getPersistenceStatus(state = {}, errors = []) {
+  const attempted = Number(state?.attempted || 0);
+  const succeeded = Number(state?.succeeded || 0);
+  if (!attempted) return "not_needed";
+  if (!errors.length && succeeded === attempted) return "saved";
+  if (succeeded > 0) return "partial";
+  return "not_saved";
+}
+
 export async function persistWithoutStopping(errors, operation, write, state = null) {
   if (state) state.attempted = (state.attempted || 0) + 1;
   try {
@@ -1823,11 +1832,11 @@ export async function handleResearchStream(env, body, controller, signal) {
     }
 
     for (const result of results) {
-      result._persistence_status = persistenceErrors.length ? "not_saved" : persistenceState.attempted ? "saved" : "not_needed";
+      result._persistence_status = getPersistenceStatus(persistenceState, persistenceErrors);
       result._persistence_errors = persistenceErrors.length ? persistenceErrors.slice() : null;
     }
     send({ type: "done", movies: results, persistence: {
-      status: persistenceErrors.length ? "partial_or_failed" : persistenceState.attempted ? "saved" : "not_needed",
+      status: getPersistenceStatus(persistenceState, persistenceErrors),
       attempted: persistenceState.attempted,
       succeeded: persistenceState.succeeded,
       errors: persistenceErrors
@@ -2634,11 +2643,11 @@ export async function handleMovieDetails(env, body, signal) {
   if (sourceErrors.length) {
     merged._source_errors = sourceErrors;
   }
-  merged._persistence_status = persistenceErrors.length ? "not_saved" : persistenceState.attempted ? "saved" : "not_needed";
+  merged._persistence_status = getPersistenceStatus(persistenceState, persistenceErrors);
   merged._persistence_errors = persistenceErrors.length ? persistenceErrors : null;
 
   return { movie: merged, persistence: {
-    status: persistenceErrors.length ? "partial_or_failed" : persistenceState.attempted ? "saved" : "not_needed",
+    status: getPersistenceStatus(persistenceState, persistenceErrors),
     attempted: persistenceState.attempted,
     succeeded: persistenceState.succeeded,
     errors: persistenceErrors
