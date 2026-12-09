@@ -139,10 +139,9 @@ test('Daha fazla eksik kart detaylarını yükler; ? yalnızca seçilen alanı y
     '? isteği yalnızca tıklanan alanı onlyFields=[field] ile istemeli');
   assert.doesNotMatch(fieldBlock, /fetchMovieDetails\(movie,\s*false,\s*undefined,\s*searchState\.aiInstruction \|\| ""\s*\)/,
     '? handler içinde tüm kart detaylarını isteyen ikinci bir istek bulunmamalı');
-  assert.match(fieldBlock, /const displayField = field === "dialogue_density_subtitle"/);
-  assert.match(fieldBlock, /const selector = `\[data-detail-field=/);
-  assert.match(fieldBlock, /oldRows\.forEach/,
-    'alan yenileme yalnızca hedef alanın DOM satırını güncellemeli');
+  assert.match(fieldBlock, /ARTICLE_MOVIE\.set\(newCard, merged\)/);
+  assert.match(fieldBlock, /card\.replaceWith\(newCard\)/,
+    'alan yenileme yeni film verisini tüm kart görünümüne uygulamalı');
   assert.match(render, /data-field-refresh/);
 });
 

@@ -62,3 +62,31 @@ test('MDBList worker can pin requests to its assigned account pool', async () =>
     assert.equal(result.account_no, 3);
   } finally { globalThis.fetch = original; }
 });
+
+test('MDBList source fetch falls back to in-memory quota tracking when D1 daily row writes are exhausted', async () => {
+  const original = globalThis.fetch;
+  let sourceCalls = 0;
+  const quotaDb = {
+    prepare() {
+      return {
+        bind() { return this; },
+        async first() { throw new Error("Your account has exceeded D1's free tier daily row write limit."); },
+        async run() { throw new Error("Your account has exceeded D1's free tier daily row write limit."); }
+      };
+    }
+  };
+  globalThis.fetch = async url => {
+    sourceCalls++;
+    assert.equal(new URL(url).searchParams.get('apikey'), 'quota-mdblist-key');
+    return new Response(JSON.stringify({ title: 'Temporary result', ratings: [{ source: 'tomatoes', value: 88 }] }), {
+      status: 200, headers: { 'content-type': 'application/json' }
+    });
+  };
+  try {
+    const result = await fetchMDBListMovie({ DB: quotaDb, MDBL_API_KEY_1: 'quota-mdblist-key' }, 'tt0111161');
+    assert.equal(sourceCalls, 1);
+    assert.equal(result.ratings.rotten_tomatoes_tomatometer.value, 88);
+    const status = await getMDBListAccountStatus({ DB: quotaDb, MDBL_API_KEY_1: 'quota-mdblist-key' });
+    assert.ok(status[0].dailyCount >= 1, 'the in-memory reservation remains visible when D1 cannot be written');
+  } finally { globalThis.fetch = original; }
+});

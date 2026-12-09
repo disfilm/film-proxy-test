@@ -144,10 +144,12 @@ test("Daha fazla kartın eksik ek detaylarını yükler; ? yalnızca tıklanan a
     '? handler genel kart detay isteği başlatmamalı');
   assert.match(field, /fieldOptions/);
   assert.match(field, /const currentMovie = ARTICLE_MOVIE\.get\(card\) \|\| movie/);
-  assert.match(field, /const displayField = field === "dialogue_density_subtitle" \? "dialogue_density" : field/);
-  assert.match(field, /const selector = `\[data-detail-field=/);
-  assert.match(field, /oldRows\.forEach/,
-    'yanıt yalnızca hedef alanın DOM satırına uygulanmalı');
+  assert.match(field, /ARTICLE_MOVIE\.set\(newCard, merged\)/);
+  assert.match(field, /card\.replaceWith\(newCard\)/,
+    'yenilenen alanın güncel değeri yeni kart görünümüne uygulanmalı');
+  assert.match(render, /runResearch\(\[movie\], filters, \{ refresh: true, forceAll: !!forceAll \}\)/);
+  assert.match(render, /fetch\(\`\$\{API_BASE\}\/images\?/,
+    'genel kart yenilemesi görsel kaynaklarını da yeniden sorgulamalı');
 });
 
 test("Ekşi iframe and external fallback are only attached after explicit interactions", async () => {
