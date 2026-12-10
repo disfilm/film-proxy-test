@@ -443,7 +443,7 @@ export async function handleAdmin(request, env, ctx) {
         : 10;
       const offset = (page - 1) * pageSize;
       const { results } = await env.DB.prepare(
-        `SELECT id, register_number, username, email, is_admin, is_approved, is_public, is_suspended, rating_visibility, created_at, suspended_at
+        `SELECT id, register_number, username, email, is_email_verified, is_admin, is_approved, is_public, is_suspended, rating_visibility, created_at, suspended_at
          FROM users WHERE deleted_at IS NULL ORDER BY id ASC LIMIT ? OFFSET ?`
       ).bind(pageSize, offset).all();
       const { results: countRows } = await env.DB.prepare("SELECT COUNT(*) AS c FROM users WHERE deleted_at IS NULL").all();
@@ -504,6 +504,20 @@ export async function handleAdmin(request, env, ctx) {
         page,
         pageSize
       });
+    }
+
+    // Admin: kullanıcıya mevcut uygulama içi mesaj sistemi üzerinden özel mesaj gönder.
+    const userMessageMatch = path.match(/^\/users\/(\d+)\/message$/);
+    if (userMessageMatch && request.method === "POST") {
+      const userId = Number(userMessageMatch[1]);
+      let body; try { body = await request.json(); } catch { return jsonErr("Geçersiz JSON", 400); }
+      const content = String(body.content || "").trim();
+      if (content.length < 1 || content.length > 5000) return jsonErr("Mesaj 1-5000 karakter olmalı", 400);
+      const target = await env.DB.prepare("SELECT id FROM users WHERE id = ? AND deleted_at IS NULL").bind(userId).first();
+      if (!target) return jsonErr("Kullanıcı bulunamadı", 404);
+      if (Number(sess.user_id) === userId) return jsonErr("Kendinize mesaj gönderemezsiniz", 400);
+      await env.DB.prepare("INSERT INTO messages (from_user_id, to_user_id, content, created_at) VALUES (?, ?, ?, ?)").bind(sess.user_id, userId, content, now()).run();
+      return jsonRes({ ok: true, message: "Özel mesaj gönderildi." });
     }
 
     if (path.startsWith("/users/") && request.method === "PUT") {
