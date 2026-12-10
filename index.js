@@ -957,8 +957,8 @@ try {
 
         if (imdbId) {
           await env.DB.prepare(
-            "UPDATE user_movies SET tmdb_id = ?, updated_at = ? WHERE imdb_id = ?"
-          ).bind(tmdbId, Math.floor(Date.now() / 1000), imdbId).run();
+            "UPDATE user_movies SET tmdb_id = ?, updated_at = ? WHERE imdb_id = ? AND tmdb_id IS NOT ?"
+          ).bind(tmdbId, Math.floor(Date.now() / 1000), imdbId, tmdbId).run();
         }
 
         return response({ ok: true, tmdbId, movie: result.movie });
@@ -1008,13 +1008,21 @@ try {
       );
 
       await env.DB.prepare(
-        "UPDATE movie_profiles SET title = COALESCE(?, title), year = COALESCE(?, year), data_json = ?, updated_at = ? WHERE movie_id = ?"
+        `UPDATE movie_profiles SET title = COALESCE(?, title), year = COALESCE(?, year), data_json = ?, updated_at = ?
+         WHERE movie_id = ? AND (
+           data_json IS NOT ?
+           OR (? IS NOT NULL AND title IS NOT ?)
+           OR (? IS NOT NULL AND year IS NOT ?)
+         )`
       ).bind(
         newTitle,
         newYear,
         JSON.stringify(profile),
         Math.floor(Date.now() / 1000),
-        movieId
+        movieId,
+        JSON.stringify(profile),
+        newTitle, newTitle,
+        newYear, newYear
       ).run();
 
       return response({ ok: true, movie: profile });

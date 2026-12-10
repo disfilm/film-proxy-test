@@ -974,7 +974,7 @@ export async function handleUser(request, env, ctx) {
     if (!["watched", "want", "wont"].includes(lt)) return jsonErr("listType watched/want/wont olmalı", 400);
     const isPublic = !!body.isPublic;
     const now = Math.floor(Date.now() / 1000);
-    try { await env.DB.prepare(`INSERT INTO user_list_settings (user_id, list_type, is_public, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, list_type) DO UPDATE SET is_public = excluded.is_public, updated_at = excluded.updated_at`).bind(sess.user_id, lt, isPublic ? 1 : 0, now).run(); return jsonRes({ ok: true, listType: lt, isPublic }); }
+    try { await env.DB.prepare(`INSERT INTO user_list_settings (user_id, list_type, is_public, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, list_type) DO UPDATE SET is_public = excluded.is_public, updated_at = excluded.updated_at WHERE user_list_settings.is_public IS NOT excluded.is_public`).bind(sess.user_id, lt, isPublic ? 1 : 0, now).run(); return jsonRes({ ok: true, listType: lt, isPublic }); }
     catch (e) { return jsonErr(e.message, 500); }
   }
 
@@ -1001,10 +1001,18 @@ export async function handleUser(request, env, ctx) {
   }
   if (path === "/profile" && request.method === "PUT") {
     let body; try { body = await request.json(); } catch { return jsonErr("Geçersiz JSON", 400); }
-    const now = Math.floor(Date.now() / 1000);
-    if (typeof body.isPublic === "boolean") await env.DB.prepare("UPDATE users SET is_public = ?, updated_at = ? WHERE id = ?").bind(body.isPublic ? 1 : 0, now, sess.user_id).run();
-    if (typeof body.ratingVisibility === "string" && ["public", "private"].includes(body.ratingVisibility)) {
-      await env.DB.prepare("UPDATE users SET rating_visibility = ?, updated_at = ? WHERE id = ?").bind(body.ratingVisibility, now, sess.user_id).run();
+    const publicValue = typeof body.isPublic === "boolean" ? (body.isPublic ? 1 : 0) : null;
+    const ratingValue = typeof body.ratingVisibility === "string" && ["public", "private"].includes(body.ratingVisibility)
+      ? body.ratingVisibility : null;
+    if (publicValue !== null || ratingValue !== null) {
+      const now = Math.floor(Date.now() / 1000);
+      await env.DB.prepare(`UPDATE users
+        SET is_public = COALESCE(?, is_public), rating_visibility = COALESCE(?, rating_visibility), updated_at = ?
+        WHERE id = ? AND (
+          (? IS NOT NULL AND is_public IS NOT ?)
+          OR (? IS NOT NULL AND rating_visibility IS NOT ?)
+        )`).bind(publicValue, ratingValue, now, sess.user_id,
+          publicValue, publicValue, ratingValue, ratingValue).run();
     }
     return jsonRes({ ok: true });
   }
@@ -1345,7 +1353,7 @@ export async function handleUser(request, env, ctx) {
     } catch (e) { console.warn("refresh-card meta:", e.message); }
     try {
       const r = await refreshCardForImdb(env, imdbId, request.signal, meta);
-      await env.DB.prepare("UPDATE user_movies SET tmdb_id = ?, updated_at = ? WHERE (imdb_id = ? OR imdb_id = ?)").bind(r.tmdbId, Math.floor(Date.now() / 1000), imdbId, `tt${imdbId}`).run();
+      await env.DB.prepare("UPDATE user_movies SET tmdb_id = ?, updated_at = ? WHERE (imdb_id = ? OR imdb_id = ?) AND tmdb_id IS NOT ?").bind(r.tmdbId, Math.floor(Date.now() / 1000), imdbId, `tt${imdbId}`, r.tmdbId).run();
       return jsonRes({ ok: true, tmdbId: r.tmdbId, movie: r.movie, disambiguation: r.disambiguation, message: "Film kartı oluşturuldu/güncellendi." });
     } catch (e) {
       // === FAZ 8 C-2: Ambiguous → 422 + candidates listesi ===
@@ -1364,7 +1372,7 @@ export async function handleUser(request, env, ctx) {
     const stmts = [];
     for (const [field, value] of Object.entries(votes)) {
       if (value === null || value === undefined) stmts.push(env.DB.prepare("DELETE FROM user_votes WHERE user_id = ? AND movie_id = ? AND field = ?").bind(sess.user_id, movieId, field));
-      else stmts.push(env.DB.prepare(`INSERT INTO user_votes (user_id, movie_id, field, value_json, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, movie_id, field) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`).bind(sess.user_id, movieId, field, JSON.stringify(value), now));
+      else stmts.push(env.DB.prepare(`INSERT INTO user_votes (user_id, movie_id, field, value_json, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, movie_id, field) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at WHERE user_votes.value_json IS NOT excluded.value_json`).bind(sess.user_id, movieId, field, JSON.stringify(value), now));
     }
     if (stmts.length) await env.DB.batch(stmts);
     return jsonRes({ ok: true });

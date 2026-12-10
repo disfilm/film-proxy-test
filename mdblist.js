@@ -83,7 +83,15 @@ async function writeState(env, state) {
       api_daily_reset_at=COALESCE(excluded.api_daily_reset_at,mdblist_account_state.api_daily_reset_at),
       api_window_limit=COALESCE(excluded.api_window_limit,mdblist_account_state.api_window_limit),
       api_window_remaining=COALESCE(excluded.api_window_remaining,mdblist_account_state.api_window_remaining),
-      retry_after_until=COALESCE(excluded.retry_after_until,mdblist_account_state.retry_after_until),updated_at=excluded.updated_at`)
+      retry_after_until=COALESCE(excluded.retry_after_until,mdblist_account_state.retry_after_until),updated_at=excluded.updated_at
+      WHERE mdblist_account_state.cooldown_until IS NOT excluded.cooldown_until
+        OR mdblist_account_state.last_status IS NOT excluded.last_status
+        OR (excluded.api_daily_limit IS NOT NULL AND mdblist_account_state.api_daily_limit IS NOT excluded.api_daily_limit)
+        OR (excluded.api_daily_remaining IS NOT NULL AND mdblist_account_state.api_daily_remaining IS NOT excluded.api_daily_remaining)
+        OR (excluded.api_daily_reset_at IS NOT NULL AND mdblist_account_state.api_daily_reset_at IS NOT excluded.api_daily_reset_at)
+        OR (excluded.api_window_limit IS NOT NULL AND mdblist_account_state.api_window_limit IS NOT excluded.api_window_limit)
+        OR (excluded.api_window_remaining IS NOT NULL AND mdblist_account_state.api_window_remaining IS NOT excluded.api_window_remaining)
+        OR (excluded.retry_after_until IS NOT NULL AND mdblist_account_state.retry_after_until IS NOT excluded.retry_after_until)`)
       .bind(state.account_no, state.cooldown_until || 0, state.daily_count || 0, state.daily_date || new Date().toISOString().slice(0,10), state.window_count || 0, state.window_started_at || now(), state.last_status || null, state.api_daily_limit ?? null, state.api_daily_remaining ?? null, state.api_daily_reset_at ?? null, state.api_window_limit ?? null, state.api_window_remaining ?? null, state.retry_after_until ?? null, now()).run();
   } catch (e) { console.warn("[mdblist] state write", e.message); }
 }

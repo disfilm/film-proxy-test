@@ -1377,18 +1377,57 @@ async function loadStoredVisualSamples(env, movieId) {
   }
 }
 
-async function saveVisualSamples(env, movieId, images) {
+export async function saveVisualSamples(env, movieId, images) {
   if (!env.DB) throw new Error("Uygulama veritabanı bağlantısı yok; görsel örnekleri kaydedilmedi.");
-  if (!movieId || !images.length) return;
+  if (!movieId || !images.length) return false;
+
+  const movieKey = String(movieId);
+  const desired = images.map((img) => ({
+    source_url: String(img.url || ""),
+    source_id: String(img.source_id || ""),
+    source_name: String(img.source || ""),
+    license: String(img.license || ""),
+    attribution: String(img.attribution || ""),
+    match_confidence: img.source === "crawlora" ? 0.95 : 0.8,
+    image_hash: null,
+    sample_timestamp: Number(img.position || img.sample_order || 0),
+  }));
+
+  // Aynı görsel seti tekrar geldiyse DELETE + INSERT zinciri çalıştırma.
+  // Okuma başarısız olursa eski davranışa dönülür; kalıcı kayıt atlanmaz.
+  try {
+    const { results } = await env.DB.prepare(`SELECT source_url, source_id, source_name, license, attribution,
+      match_confidence, image_hash, sample_timestamp
+      FROM visual_samples WHERE movie_id = ? AND source_type = 'still_frame' ORDER BY id ASC`)
+      .bind(movieKey).all();
+    const existing = results || [];
+    const same = existing.length === desired.length && existing.every((row, i) => {
+      const next = desired[i];
+      return String(row.source_url || "") === next.source_url
+        && String(row.source_id || "") === next.source_id
+        && String(row.source_name || "") === next.source_name
+        && String(row.license || "") === next.license
+        && String(row.attribution || "") === next.attribution
+        && Number(row.match_confidence) === next.match_confidence
+        && (row.image_hash ?? null) === next.image_hash
+        && Number(row.sample_timestamp || 0) === next.sample_timestamp;
+    });
+    if (same) return false;
+  } catch (error) {
+    console.warn("[visual-samples] mevcut set karşılaştırılamadı; kayıt yenilenecek:", error.message);
+  }
+
   const now = Math.floor(Date.now() / 1000);
-  const statements = [env.DB.prepare("DELETE FROM visual_samples WHERE movie_id = ? AND source_type = 'still_frame'").bind(String(movieId))];
-  for (const img of images) {
+  const statements = [env.DB.prepare("DELETE FROM visual_samples WHERE movie_id = ? AND source_type = 'still_frame'").bind(movieKey)];
+  for (let i = 0; i < images.length; i++) {
+    const next = desired[i];
     statements.push(env.DB.prepare(`INSERT INTO visual_samples
       (movie_id, source_type, source_url, source_id, source_name, license, attribution, match_confidence, image_hash, sample_timestamp, created_at)
       VALUES (?, 'still_frame', ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(String(movieId), img.url, String(img.source_id || ""), String(img.source || ""), String(img.license || ""), String(img.attribution || ""), img.source === "crawlora" ? 0.95 : 0.8, null, Number(img.position || img.sample_order || 0), now));
+      .bind(movieKey, next.source_url, next.source_id, next.source_name, next.license, next.attribution, next.match_confidence, null, next.sample_timestamp, now));
   }
   await env.DB.batch(statements);
+  return true;
 }
 async function wikidataBatchOnce(env, movies, timeoutMs, outerSignal) { const results = new Map(); if (!movies.length) return results; const rows = movies.map(m => { const title = (m.original_title || m.title || "").replace(/\\/g, "\\\\").replace(/"/g, '\\"'); return `("${title}"@en ${m.id})`; }).join(" "); const query = `SELECT ?movieId ?item ?originalWorkLabel ?filmingLocationLabel ?filmingCountryLabel ?award ?awardLabel ?nominatedLabel WHERE { VALUES (?title ?movieId) { ${rows} } ?item rdfs:label ?title . ?item wdt:P31 wd:Q11424 . OPTIONAL { ?item wdt:P144 ?originalWork. } OPTIONAL { ?item wdt:P915 ?filmingLocation. } OPTIONAL { ?filmingLocation wdt:P17 ?filmingCountry. } OPTIONAL { ?item wdt:P166 ?award. } OPTIONAL { ?item wdt:P1411 ?nominated. } SERVICE wikibase:label { bd:serviceParam wikibase:language "en,tr". } } LIMIT ${SETTINGS.sources.queryLimits.wikidataBatchRows}`; const url = "https://query.wikidata.org/sparql?query=" + encodeURIComponent(query); const data = await fetchJSON(url, { headers: { "Accept": "application/sparql-results+json", "User-Agent": USER_AGENT } }, "Wikidata", timeoutMs, outerSignal); const bindings = data.results?.bindings || []; const byId = new Map(); for (const b of bindings) { const id = b.movieId?.value || ""; if (!byId.has(id)) byId.set(id, { originalWork: null, locations: new Set(), countries: new Set(), awards: new Set(), nominations: new Set() }); const rec = byId.get(id); if (b.originalWorkLabel?.value) rec.originalWork = b.originalWorkLabel.value; if (b.filmingLocationLabel?.value) rec.locations.add(b.filmingLocationLabel.value); if (b.filmingCountryLabel?.value) rec.countries.add(b.filmingCountryLabel.value); const aq = b.award?.value || ""; if (aq) { const q = aq.split("/").pop(); if (/^Q\d+$/.test(q)) rec.awards.add(q); } const nq = b.nominated?.value || ""; if (nq) { const q = nq.split("/").pop(); if (/^Q\d+$/.test(q)) rec.nominations.add(q); } } for (const [id, rec] of byId) results.set(id, { originalWork: rec.originalWork, filmingLocations: [...rec.locations], filmingCountries: [...rec.countries], awards: [...rec.awards], nominations: [...rec.nominations] }); return results; }
 export async function wikidataBatch(env, movies, outerSignal) { try { return await wikidataBatchOnce(env, movies, 25000, outerSignal); } catch (e) { console.warn("wikidata batch:", e.message); return new Map(); } }
