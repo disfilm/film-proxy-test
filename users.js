@@ -692,6 +692,35 @@ async function searchCsvCache(env, filters, limit, viewerId, query) {
   return matches;
 }
 
+export function buildGlobalMovieSearch(filters = {}, query = "", options = {}) {
+  const clauses = [];
+  const params = [];
+  if (filters.yearMin != null) { clauses.push("year >= ?"); params.push(parseInt(filters.yearMin)); }
+  if (filters.yearMax != null) { clauses.push("year <= ?"); params.push(parseInt(filters.yearMax)); }
+  if (filters.runtimeMin != null) { clauses.push("runtime >= ?"); params.push(parseInt(filters.runtimeMin)); }
+  if (filters.runtimeMax != null) { clauses.push("runtime <= ?"); params.push(parseInt(filters.runtimeMax)); }
+  if (filters.imdbMin > 0) { clauses.push("imdb_rating >= ?"); params.push(Number(filters.imdbMin)); }
+  if (filters.imdbMax < 10) { clauses.push("imdb_rating <= ?"); params.push(Number(filters.imdbMax)); }
+  if (filters.imdbVotesMin != null) { clauses.push("imdb_votes >= ?"); params.push(parseInt(filters.imdbVotesMin)); }
+  const genreLabels = (filters.genres?.include || []).map(x => x.label || x).filter(Boolean);
+  for (const g of genreLabels.slice(0, 3)) { clauses.push("genres LIKE ?"); params.push(`%${g}%`); }
+  const directorLabels = (filters.director?.include || []).map(x => x.label || x).filter(Boolean);
+  for (const d of directorLabels.slice(0, 2)) { clauses.push("directors LIKE ?"); params.push(`%${d}%`); }
+  const normalizedQuery = String(query || "").trim().slice(0, 120);
+  if (normalizedQuery) {
+    // İlk sorgu 0060 migration'ındaki NOCASE başlık indekslerini kullanabilen önek aramasıdır.
+    // Yalnızca gerektiğinde çağrılan contains modu orta başlık eşleşmelerini korur.
+    const pattern = options.contains === true ? `%${normalizedQuery}%` : `${normalizedQuery}%`;
+    clauses.push("(title_original LIKE ? COLLATE NOCASE OR title_tr LIKE ? COLLATE NOCASE OR imdb_id = ? OR imdb_id LIKE ?)");
+    params.push(pattern, pattern, normalizedQuery, pattern);
+  }
+  const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+  return {
+    sql: `SELECT movie_id, imdb_id, tmdb_id, title_original, title_tr, year, runtime, imdb_rating, imdb_votes, genres, directors, data_json FROM global_movies ${where} ORDER BY imdb_votes DESC, imdb_rating DESC LIMIT ?`,
+    params
+  };
+}
+
 export async function handleUser(request, env, ctx) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
   const url = new URL(request.url);
@@ -1357,34 +1386,19 @@ export async function handleUser(request, env, ctx) {
     let body; try { body = await request.json(); } catch { return jsonErr("Geçersiz JSON", 400); }
     const filters = body.filters && typeof body.filters === "object" ? body.filters : {};
     const limit = Math.min(50, Math.max(1, parseInt(body.limit) || 10));
-    const query = String(body.query || "").trim();
+    const query = String(body.query || "").trim().slice(0, 120);
     try {
-      const clauses = [];
-      const params = [];
-      if (filters.yearMin != null) { clauses.push("year >= ?"); params.push(parseInt(filters.yearMin)); }
-      if (filters.yearMax != null) { clauses.push("year <= ?"); params.push(parseInt(filters.yearMax)); }
-      if (filters.runtimeMin != null) { clauses.push("runtime >= ?"); params.push(parseInt(filters.runtimeMin)); }
-      if (filters.runtimeMax != null) { clauses.push("runtime <= ?"); params.push(parseInt(filters.runtimeMax)); }
-      if (filters.imdbMin > 0) { clauses.push("imdb_rating >= ?"); params.push(Number(filters.imdbMin)); }
-      if (filters.imdbMax < 10) { clauses.push("imdb_rating <= ?"); params.push(Number(filters.imdbMax)); }
-      if (filters.imdbVotesMin != null) { clauses.push("imdb_votes >= ?"); params.push(parseInt(filters.imdbVotesMin)); }
-      const genreLabels = (filters.genres?.include || []).map(x => x.label || x).filter(Boolean);
-      for (const g of genreLabels.slice(0, 3)) { clauses.push("genres LIKE ?"); params.push(`%${g}%`); }
-      const directorLabels = (filters.director?.include || []).map(x => x.label || x).filter(Boolean);
-      for (const d of directorLabels.slice(0, 2)) { clauses.push("directors LIKE ?"); params.push(`%${d}%`); }
-      if (query) { clauses.push("(title_original LIKE ? COLLATE NOCASE OR title_tr LIKE ? COLLATE NOCASE OR imdb_id = ? OR imdb_id LIKE ?)"); params.push(`${query}%`, `${query}%`, query, `${query}%`); }
-      const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-      const sql = `SELECT movie_id, imdb_id, tmdb_id, title_original, title_tr, year, runtime, imdb_rating, imdb_votes, genres, directors, data_json FROM global_movies ${where} ORDER BY imdb_votes DESC, imdb_rating DESC LIMIT ?`;
+      const { sql, params } = buildGlobalMovieSearch(filters, query);
       const dualMode = String(env.DB_ARCHITECTURE_MODE || "dual").toLowerCase() === "dual";
+      // dual modda global arşiv daima salt-okunur test/prod Turso bağlantısından okunur.
       const archiveDB = dualMode ? env.TURSO_DB : (env.TURSO_DB || env.DB);
       if (!archiveDB) return jsonErr("Global katalog için salt okunur Turso bağlantısı kullanılamıyor.", 503);
       let { results } = await archiveDB.prepare(sql).bind(...params, limit).all();
-      // Başlığın ortasından arama yapılırsa prefix indeksinden sonuç çıkmayabilir;
-      // yalnızca bu durumda daha pahalı contains aramasına geri dön.
-      if (query && !(results || []).length) {
-        const containsParams = [...params];
-        containsParams.splice(-4, 4, `%${query}%`, `%${query}%`, query, `%${query}%`);
-        ({ results } = await archiveDB.prepare(sql).bind(...containsParams, limit).all());
+      // Kısa sorgularda contains taraması çok pahalıdır. 3+ karakterde, önek
+      // eşleşmesi yoksa orta başlık eşleşmesini korumak için tek fallback yap.
+      if (query.length >= 3 && !(results || []).length) {
+        const contains = buildGlobalMovieSearch(filters, query, { contains: true });
+        ({ results } = await archiveDB.prepare(contains.sql).bind(...contains.params, limit).all());
       }
       const movies = (results || []).map(r => {
         const d = safeJSON(r.data_json, {}) || {};
